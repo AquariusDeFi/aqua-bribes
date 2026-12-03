@@ -196,3 +196,48 @@ class ContractAttributionTests(TestCase):
         identity = hashlib.sha256(encoded).hexdigest()
         with self.assertRaises(ValueError):
             validate_source(identity, value['payload'])
+
+    @override_settings(CONTRACT_MARKET_VOTES_ENABLED=True, CONTRACT_MARKET_VOTING_ID=PROXY)
+    def test_market_hour_pins_close_and_splits_before_rounding(self):
+        hour = AT.replace(minute=0, second=0)
+        h = 156 * 604800
+        payload = {
+            'capability': 'aquarius.ice.market_donor_hour.v1', 'effective_timestamp': int(hour.timestamp()),
+            'network_id': hashlib.sha256(PASSPHRASE.encode()).hexdigest(), 'locker': LOCKER,
+            'market': PROXY, 'upvote': PROXY, 'weight_denominator': h,
+            'ledger': {'sequence': 90, 'closed_at': int(hour.timestamp()) - 1, 'hash': 'a' * 64},
+            'delegates': {B: [{'donor': A, 'weight': '2'}, {'donor': C, 'weight': '1'}]},
+        }
+
+        def digest(obj):
+            return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+        value = {'id': digest(payload), 'payload': payload}
+        with patch('aquarius_bribes.rewards.contract_delegation.requests.request',
+                   return_value=SimpleNamespace(status_code=200, json=lambda: value)) as request:
+            record = source_snapshot(hour)
+        self.assertIn('/donor-hours/{0}/'.format(int(hour.timestamp())), request.call_args.args[1])
+        self.assertEqual(request.call_args.args[0], 'GET')
+        with (patch('aquarius_bribes.rewards.contract_delegation.timezone.now', return_value=hour.replace(hour=17)),
+              patch('aquarius_bribes.rewards.contract_delegation.requests.request', side_effect=AssertionError())):
+            self.assertEqual(source_snapshot().source_id, record.source_id)
+        loader = VotesLoader(self.market.pk, hour, source_snapshot=record)
+        row = {'voting_account': B, 'votes_value': '0.0000006', 'asset_votes': [
+            {'asset': f'{OWN.code}:{ISSUER}', 'weight_numerator': str(3 * h // 2), 'votes_value': '0.0000001'},
+            {'asset': f'{INCOMING.code}:{ISSUER}', 'weight_numerator': str(9 * h // 2), 'votes_value': '0.0000004'},
+        ]}
+        contents = {'as_of': int(hour.timestamp()), 'network_id': payload['network_id'], 'market_key': self.market.pk,
+                    'market_contract': PROXY, 'ledger': payload['ledger'], 'weight_denominator': h, 'results': [row]}
+        body = dict(contents, count=1, next=None, view_id=digest(contents))
+        with patch('aquarius_bribes.rewards.votes_loader.requests.get', return_value=SimpleNamespace(
+                status_code=200, json=lambda: body, raise_for_status=lambda: None)) as get:
+            loader.load_votes()
+        self.assertIn('&exact=1', get.call_args.args[0])
+        weight = dict(VoteSnapshot.objects.filter(has_delegation=False).values_list('voting_account', 'votes_value'))
+        self.assertEqual(weight, {A: Decimal('0.0000003'), B: Decimal('0.0000001'), C: Decimal('0.0000001')})
+        self.assertEqual(VoteSnapshot.objects.get(has_delegation=True).votes_value, Decimal('0.0000006'))
+        body['ledger'] = dict(payload['ledger'], hash='b' * 64)
+        reply = SimpleNamespace(status_code=200, json=lambda: body, raise_for_status=lambda: None)
+        with (patch('aquarius_bribes.rewards.votes_loader.requests.get', return_value=reply),
+              self.assertRaisesRegex(ValueError, 'ledger')):
+            VotesLoader(self.market.pk, hour, source_snapshot=record)._get_page(1)

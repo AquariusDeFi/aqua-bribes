@@ -11,7 +11,7 @@ import requests
 import sentry_sdk
 from stellar_sdk import StrKey
 
-from aquarius_bribes.rewards.contract_delegation import validate_source
+from aquarius_bribes.rewards.contract_delegation import HORIZON, SourceUnavailable, validate_source
 from aquarius_bribes.rewards.models import ClaimableBalance, VoteSnapshot
 from aquarius_bribes.rewards.utils import _get_not_unconditinal_predicate
 from aquarius_bribes.utils.assets import get_asset_string
@@ -26,7 +26,8 @@ class VotesLoader(object):
         self._contract_view = None
         self._contract_count = None
         self._contract_rows = []
-        if getattr(settings, 'CONTRACT_DELEGATION_SNAPSHOTS_ENABLED', False) and source_snapshot is None:
+        if (source_snapshot is None
+                and (settings.CONTRACT_DELEGATION_SNAPSHOTS_ENABLED or settings.CONTRACT_MARKET_VOTES_ENABLED)):
             raise ValueError('Contract mode requires an immutable source snapshot')
         if source_snapshot is not None:
             at = validate_source(source_snapshot.source_id, source_snapshot.payload)
@@ -41,10 +42,13 @@ class VotesLoader(object):
         response = requests.get(
             f'{self.base_url}/api/market-keys/{self.market_key}/votes/'
             f'?limit={page_limit}&timestamp={int(self.snapshot_time.timestamp())}&page={page}'
-            + ('&include_assets=1' if self.source_snapshot is not None else ''),
+            + ('&include_assets=1' if self.source_snapshot is not None else '')
+            + ('&exact=1' if settings.CONTRACT_MARKET_VOTES_ENABLED else ''),
             timeout=(5, 20),
         )
         if self.source_snapshot is not None:
+            if settings.CONTRACT_MARKET_VOTES_ENABLED and response.status_code == 503:
+                raise SourceUnavailable('The historical Market vote hour is unavailable')
             response.raise_for_status()
             body = response.json()
             network_id = hashlib.sha256(settings.STELLAR_PASSPHRASE.encode()).hexdigest()
@@ -53,6 +57,13 @@ class VotesLoader(object):
                     or type(body.get('count')) is not int or not 0 <= body['count'] <= 10000
                     or not re.fullmatch('[0-9a-f]{64}', str(body.get('view_id')))):
                 raise ValueError('Voting source did not confirm the pinned time, network and complete view')
+            binding = {}
+            if settings.CONTRACT_MARKET_VOTES_ENABLED:
+                payload = self.source_snapshot.payload
+                binding = {'ledger': payload['ledger'], 'market_contract': payload['market'],
+                           'weight_denominator': payload['weight_denominator']}
+                if any(body.get(key) != value for key, value in binding.items()):
+                    raise ValueError('Vote and donor sources differ in network ledger, Market or units')
             if self._contract_view is None:
                 self._contract_view, self._contract_count = body['view_id'], body['count']
             if (body['view_id'], body['count']) != (self._contract_view, self._contract_count):
@@ -65,7 +76,7 @@ class VotesLoader(object):
                 raise ValueError('Empty intermediate vote page')
             if not self._contract_has_next:
                 contents = {'as_of': body['as_of'], 'network_id': network_id,
-                            'market_key': str(self.market_key), 'results': self._contract_rows}
+                            'market_key': str(self.market_key), 'results': self._contract_rows, **binding}
                 encoded = json.dumps(contents, sort_keys=True, separators=(',', ':')).encode()
                 actual = hashlib.sha256(encoded).hexdigest()
                 if len(self._contract_rows) != self._contract_count or actual != self._contract_view:
@@ -194,6 +205,7 @@ class VotesLoader(object):
         if not isinstance(components, list) or not components:
             raise ValueError('Per-asset vote components are required')
         amounts = {}
+        numerators = {}
         for component in components:
             asset = component['asset']
             value = Decimal(component['votes_value'])
@@ -202,12 +214,29 @@ class VotesLoader(object):
             if asset in amounts:
                 raise ValueError('Duplicate vote asset component')
             amounts[asset] = value
-        total = sum(amounts.values(), Decimal(0))
+            if settings.CONTRACT_MARKET_VOTES_ENABLED:
+                raw = component.get('weight_numerator')
+                if not isinstance(raw, str) or not re.fullmatch(r'0|[1-9][0-9]{0,79}', raw):
+                    raise ValueError('Invalid exact Market component')
+                numerators[asset] = int(raw)
+                if value != Decimal(numerators[asset] // HORIZON).scaleb(-7):
+                    raise ValueError('Vote component differs from its exact Market weight')
+        total = (Decimal(sum(numerators.values()) // HORIZON).scaleb(-7) if numerators
+                 else sum(amounts.values(), Decimal(0)))
         if total != Decimal(vote['votes_value']):
             raise ValueError('Vote components differ from the aggregate')
         delegated_assets = {get_asset_string(asset) for _, asset in settings.DELEGATABLE_ASSETS}
         incoming = sum((value for asset, value in amounts.items() if asset in delegated_assets), Decimal(0))
-        if not incoming:
+        if numerators:
+            own_assets = {get_asset_string(asset) for asset, _ in settings.DELEGATABLE_ASSETS}
+            if set(numerators) - (own_assets | delegated_assets):
+                raise ValueError('Unexpected Market lane asset')
+            units = sum(n for asset, n in numerators.items() if asset in delegated_assets)
+            own = Decimal((sum(numerators.values()) - units) // HORIZON).scaleb(-7)
+            scale = HORIZON
+        else:
+            units, own, scale = int(incoming * 10000000), total - incoming, 1
+        if not units:
             return [self.process_vote(vote)]
         donors = self.source_snapshot.payload['delegates'].get(account, [])
         if not donors:
@@ -215,12 +244,11 @@ class VotesLoader(object):
         denominator = sum(int(donor['weight']) for donor in donors)
         rows = [VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=total, voting_account=account,
                              market_key_id=self.market_key, has_delegation=True)]
-        if total > incoming:
-            rows.append(VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=total - incoming,
+        if own:
+            rows.append(VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=own,
                                      voting_account=account, market_key_id=self.market_key))
-        units = int(incoming * 10000000)
         for donor in donors:
-            allocated = units * int(donor['weight']) // denominator
+            allocated = units * int(donor['weight']) // (denominator * scale)
             rows.append(VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=Decimal(allocated).scaleb(-7),
                                      voting_account=donor['donor'], delegate_owner=account,
                                      market_key_id=self.market_key, is_delegated=True))

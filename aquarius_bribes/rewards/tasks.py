@@ -13,7 +13,7 @@ from stellar_sdk import Asset
 
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe
 from aquarius_bribes.rewards.claim_loader import ClaimLoader
-from aquarius_bribes.rewards.contract_delegation import source_snapshot, validate_source
+from aquarius_bribes.rewards.contract_delegation import SourceUnavailable, source_snapshot, validate_source
 from aquarius_bribes.rewards.eligibility import get_payable_votes
 from aquarius_bribes.rewards.models import ClaimableBalance, ContractDelegationSnapshot, VoteSnapshot
 from aquarius_bribes.rewards.reward_payer import RewardPayer
@@ -64,15 +64,22 @@ def task_run_load_votes():
     task_make_trustees_snapshot.delay()
 
 
-@celery_app.task(ignore_result=True, soft_time_limit=60 * 60 * 1, time_limit=60 * (60 * 1 + 5))
-def task_load_votes(snapshot_time=None):
+@celery_app.task(bind=True, ignore_result=True, soft_time_limit=60 * 60 * 1, time_limit=60 * (60 * 1 + 5))
+def task_load_votes(self, snapshot_time=None):
     cache.set(LOAD_VOTES_TASK_ACTIVE_KEY, True, LOAD_VOTES_TASK_TTL)
     try:
-        if getattr(settings, 'CONTRACT_DELEGATION_SNAPSHOTS_ENABLED', False):
+        if settings.CONTRACT_MARKET_VOTES_ENABLED and snapshot_time is None:
+            hour = timezone.now().replace(minute=0, second=0, microsecond=0)
+            retained = ContractDelegationSnapshot.objects.filter(day=hour.date()).first()
+            snapshot_time = validate_source(retained.source_id, retained.payload) if retained else hour
+        if settings.CONTRACT_DELEGATION_SNAPSHOTS_ENABLED or settings.CONTRACT_MARKET_VOTES_ENABLED:
             now = snapshot_time or timezone.now()
             if not AggregatedByAssetBribe.objects.filter(start_at__lte=now, stop_at__gt=now).exists():
                 return
-            source = source_snapshot(snapshot_time)
+            try:
+                source = source_snapshot(snapshot_time)
+            except SourceUnavailable as exc:
+                raise self.retry(args=(snapshot_time,), countdown=60, max_retries=60, exc=exc)
             at = validate_source(source.source_id, source.payload)
             markets = sorted(AggregatedByAssetBribe.objects.filter(
                 start_at__lte=at, stop_at__gt=at,
@@ -86,7 +93,10 @@ def task_load_votes(snapshot_time=None):
                 if VoteSnapshot.objects.filter(snapshot_time=at.date()).exists():
                     raise ValueError('Existing daily vote rows cannot be mixed with contract attribution')
                 for market_key in markets:
-                    VotesLoader(market_key, at, source_snapshot=source).load_votes()
+                    try:
+                        VotesLoader(market_key, at, source_snapshot=source).load_votes()
+                    except SourceUnavailable as exc:
+                        raise self.retry(args=(at,), countdown=60, max_retries=60, exc=exc)
                 source.votes_loaded = True
                 source.loaded_markets = markets
                 source.save(update_fields=['votes_loaded', 'loaded_markets'])

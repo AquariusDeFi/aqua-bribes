@@ -188,3 +188,19 @@ Project Link: [https://github.com/AquaToken/aqua-bribes](https://github.com/Aqua
 [license-shield]: https://img.shields.io/github/license/AquaToken/aqua-bribes.svg?style=for-the-badge
 [license-url]: https://github.com/AquaToken/aqua-bribes/blob/master/LICENSE.txt
 [product-screenshot]: images/screenshot.png
+
+### Market voting incentives
+
+Set `CONTRACT_MARKET_VOTES_ENABLED=true` and `CONTRACT_MARKET_VOTING_ID` to the
+verified Market contract after the voting tracker and distributor cover the
+selected UTC hour. Configure the existing HTTPS voting tracker, snapshot URL and
+token, Locker, Upvote, network passphrase and delegation asset pair. The daily
+job pins the start of its selected hour and requires both feeds to attest to
+the same ledger. A missing donor hour is retried using the original timestamp.
+Enable the source before that day's first vote load. An existing daily snapshot
+must use its original source. Disable the flag before a later day's first load
+to restore the previous source.
+
+The loader retains each account's aggregate for audit and apportions Incoming
+weight among historical donors using the exact lane numerator. The normal
+trustline, reward eligibility, payout flooring and dust rules apply.
