@@ -4,7 +4,7 @@ from django.conf import settings
 
 from constance import config
 from stellar_sdk import Asset, TransactionBuilder
-from stellar_sdk.operation import PathPaymentStrictReceive
+from stellar_sdk.operation import ChangeTrust, PathPaymentStrictReceive
 from stellar_sdk.strkey import StrKey
 from stellar_sdk.utils import from_xdr_amount
 from stellar_sdk.xdr import TransactionMeta
@@ -217,8 +217,13 @@ class BribeProcessor(object):
     def claim_and_return(self, bribe, using_builder=None):
         builder = using_builder or self._get_builder()
 
+        operations_before_claim = len(builder.operations)
         builder = self.claim(bribe, using_builder=builder)
         builder = self.payment(self.bribe_address, bribe.sponsor, bribe.asset, bribe.amount, using_builder=builder)
+
+        # A trustline opened by this claim is empty again after the refund, so it is removed.
+        if any(isinstance(operation, ChangeTrust) for operation in builder.operations[operations_before_claim:]):
+            builder.append_change_trust_op(asset=bribe.asset, limit='0')
 
         if using_builder:
             return builder
