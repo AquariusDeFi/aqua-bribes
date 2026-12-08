@@ -2007,6 +2007,7 @@ class RewardPayerResilienceTests(TestCase):
             self.assertEqual(payout.status, Payout.STATUS_FAILED)
             self.assertEqual(payout.message, "unknown_response_no_successful_field")
 
+    @override_settings(DELEGATABLE_ASSETS=[])
     def test_cache_flag_ttl_applied(self):
         from aquarius_bribes.rewards.tasks import (
             LOAD_TRUSTORS_TASK_ACTIVE_KEY,
@@ -3010,3 +3011,49 @@ class DelegationSnapshotTests(TestCase):
                         VotesLoader(self.market_key, self.snapshot_time).load_votes()
 
                 self.assertFalse(VoteSnapshot.objects.exists())
+
+    def _load_votes_logs(self):
+        with mock.patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'):
+            with self.assertLogs('aquarius_bribes.rewards.tasks', level='INFO') as logs:
+                task_load_votes(snapshot_time=self.snapshot_time)
+        return logs.records
+
+    def _delegations_written_after_snapshot(self, count, amount, by_issuer):
+        written = self._horizon_time(self.snapshot_time + timedelta(seconds=4))
+        for _ in range(count):
+            owner = Keypair.random().public_key
+            self._delegation(owner, amount, ICE_ISSUER if by_issuer else owner, written)
+
+    def test_load_votes_logs_delegations_written_after_snapshot_time(self):
+        owner = Keypair.random().public_key
+        self._delegation(owner, '1000.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)))
+        self._delegations_written_after_snapshot(50, '0.2000000', by_issuer=True)
+        self._delegations_written_after_snapshot(1, '500.0000000', by_issuer=False)
+
+        records = self._load_votes_logs()
+
+        self.assertEqual([record.levelname for record in records], ['INFO'])
+        message = records[0].getMessage()
+        self.assertIn('by asset issuer: 50 balances, 10.0000000 (0.66%)', message)
+        self.assertIn('by others: 1 balances, 500.0000000 (33.11%)', message)
+        self.assertIn('delegated total 1510.0000000', message)
+
+    def test_load_votes_logs_error_when_issuer_written_share_exceeds_limit(self):
+        owner = Keypair.random().public_key
+        self._delegation(owner, '1000.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)))
+        self._delegations_written_after_snapshot(1, '50.0000000', by_issuer=True)
+
+        records = self._load_votes_logs()
+
+        self.assertEqual([record.levelname for record in records], ['INFO', 'ERROR'])
+        self.assertIn('by asset issuer: 1 balances, 50.0000000 (4.76%)', records[1].getMessage())
+
+    def test_load_votes_logs_error_when_issuer_written_count_exceeds_limit(self):
+        owner = Keypair.random().public_key
+        self._delegation(owner, '1000.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)))
+        self._delegations_written_after_snapshot(51, '0.0000001', by_issuer=True)
+
+        records = self._load_votes_logs()
+
+        self.assertEqual([record.levelname for record in records], ['INFO', 'ERROR'])
+        self.assertIn('by asset issuer: 51 balances, 0.0000051 (0.00%)', records[1].getMessage())

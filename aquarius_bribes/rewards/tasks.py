@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db import models
 from django.utils import timezone
 
 import sentry_sdk
@@ -15,10 +16,10 @@ from stellar_sdk import Asset
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe
 from aquarius_bribes.rewards.claim_loader import ClaimLoader
 from aquarius_bribes.rewards.eligibility import get_payable_votes
-from aquarius_bribes.rewards.models import ClaimableBalance
+from aquarius_bribes.rewards.models import ClaimableBalance, Claimant
 from aquarius_bribes.rewards.reward_payer import RewardPayer
 from aquarius_bribes.rewards.trustees_loader import TrusteesLoader
-from aquarius_bribes.rewards.utils import SecuredWallet
+from aquarius_bribes.rewards.utils import SecuredWallet, _get_not_unconditinal_predicate
 from aquarius_bribes.rewards.votes_loader import VotesLoader
 from aquarius_bribes.taskapp import app as celery_app
 
@@ -33,6 +34,10 @@ PAY_REWARDS_TASK_ACTIVE_KEY = 'PAY_REWARDS_TASK_ACTIVE_KEY'
 LOAD_VOTES_TASK_TTL = 60 * 60 * 2
 LOAD_TRUSTORS_TASK_TTL = 60 * 60 * 10
 PAY_REWARDS_TASK_TTL = int(PAYREWARD_TIME_LIMIT.total_seconds()) + 60 * 5
+
+# Above either limit, the delegation balances the asset issuer wrote after the snapshot time are logged as an error.
+DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_COUNT = 50
+DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_SHARE = Decimal('0.02')
 
 
 @celery_app.task(ignore_result=True)
@@ -56,6 +61,54 @@ def task_make_claims_snapshot():
         loader.make_claim_spanshot()
 
 
+def log_delegations_written_after_snapshot(snapshot_time):
+    """Log today's delegation balances last written after snapshot_time; the delegated split leaves them out."""
+    day = snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
+    asset_filter = models.Q()
+    for asset, _ in settings.DELEGATABLE_ASSETS:
+        asset_filter |= models.Q(asset_code=asset.code, asset_issuer=asset.issuer)
+    marked_balances = Claimant.objects.filter(
+        destination=settings.DELEGATE_MARKER, raw_predicate=_get_not_unconditinal_predicate(),
+    ).values('claimable_balance')
+    written_after = models.Q(last_modified_time__gt=snapshot_time)
+    by_issuer = models.Q(sponsor=models.F('asset_issuer'))
+
+    totals = ClaimableBalance.objects.filter(
+        loaded_at__gte=day, loaded_at__lt=day + timedelta(days=1), pk__in=marked_balances,
+    ).filter(asset_filter).aggregate(
+        delegated=models.Sum('amount'),
+        issuer_count=models.Count('pk', filter=written_after & by_issuer),
+        issuer_amount=models.Sum('amount', filter=written_after & by_issuer),
+        other_count=models.Count('pk', filter=written_after & ~by_issuer),
+        other_amount=models.Sum('amount', filter=written_after & ~by_issuer),
+    )
+    delegated = totals['delegated'] or Decimal(0)
+    issuer_amount = totals['issuer_amount'] or Decimal(0)
+    other_amount = totals['other_amount'] or Decimal(0)
+    issuer_share = issuer_amount / delegated if delegated else Decimal(0)
+    other_share = other_amount / delegated if delegated else Decimal(0)
+
+    issuer_part = 'by asset issuer: {0} balances, {1} ({2:.2f}%)'.format(
+        totals['issuer_count'], issuer_amount, issuer_share * 100,
+    )
+    logger.info(
+        'Delegation balances written after snapshot time %s: %s; by others: %s balances, %s (%s); '
+        'delegated total %s',
+        snapshot_time.isoformat(), issuer_part, totals['other_count'], other_amount,
+        '{0:.2f}%'.format(other_share * 100), delegated,
+    )
+    if (
+        totals['issuer_count'] > DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_COUNT
+        or issuer_share > DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_SHARE
+    ):
+        logger.error(
+            'Delegation balances written by the asset issuer after snapshot time %s are above %s balances '
+            'or %s of the delegated amount and are left out of the delegated split: %s',
+            snapshot_time.isoformat(), DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_COUNT,
+            '{0:.0%}'.format(DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_SHARE), issuer_part,
+        )
+
+
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 20, time_limit=60 * 30)
 def task_run_load_votes():
     hour = random.randint(0, 22)
@@ -73,6 +126,7 @@ def task_load_votes(snapshot_time=None):
         snapshot_time = snapshot_time.replace(minute=0, second=0, microsecond=0)
 
     task_make_claims_snapshot()
+    log_delegations_written_after_snapshot(snapshot_time)
 
     markets_with_active_bribes = AggregatedByAssetBribe.objects.filter(
         start_at__lte=snapshot_time, stop_at__gt=snapshot_time,
