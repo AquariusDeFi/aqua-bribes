@@ -323,3 +323,36 @@ class BribesLoaderIngestionTests(TestCase):
             call(cursor='stale-request-cursor'),
             call(cursor='newer-durable-cursor'),
         ])
+
+    def test_unlock_time_beyond_date_range_marks_bribe_invalid_and_page_continues(self):
+        for unlock_time, unlock_epoch in (
+            ('9999-12-20T00:00:00Z', '253401264000'),
+            ('9999-12-31T23:59:59Z', '253402300799'),
+        ):
+            with self.subTest(unlock_time=unlock_time):
+                out_of_range = self._record('balance-out-of-range', '901')
+                out_of_range['claimants'][0]['predicate'] = {
+                    'not': {
+                        'abs_before': unlock_time,
+                        'abs_before_epoch': unlock_epoch,
+                    },
+                }
+                valid = self._record('balance-after-out-of-range', '902')
+                loader = self._loader()
+                loader._get_page = MagicMock(side_effect=[[out_of_range, valid], []])
+
+                loader.load_bribes()
+
+                invalid = Bribe.objects.get(claimable_balance_id='balance-out-of-range')
+                self.assertEqual(invalid.status, Bribe.STATUS_INVALID)
+                self.assertIsNone(invalid.unlock_time)
+                self.assertIsNone(invalid.start_at)
+                self.assertEqual(
+                    Bribe.objects.get(claimable_balance_id='balance-after-out-of-range').status,
+                    Bribe.STATUS_PENDING,
+                )
+                self.assertEqual(BribeIngestionCursor.objects.get(account=COLLECTOR).paging_token, '902')
+
+            Bribe.objects.all().delete()
+            MarketKey.objects.all().delete()
+            BribeIngestionCursor.objects.all().delete()
