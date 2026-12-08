@@ -88,7 +88,12 @@ class VotesLoader(object):
             claimants__destination=voting_account
         ).filter(
             asset_filter,
-        ).filter(claimants__destination=settings.DELEGATE_MARKER)
+        ).filter(claimants__destination=settings.DELEGATE_MARKER).exclude(
+            # The delegate's vote is taken as of snapshot_time, so it is split only across
+            # balances last written by then. Balances without a time (Horizon has none for
+            # some old ones) stay in.
+            last_modified_time__gt=self.snapshot_time,
+        )
         total_delegated_votes = delegated_votes.aggregate(total_votes=models.Sum('amount'))['total_votes']
 
         if total_delegated_votes is None:

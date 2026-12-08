@@ -16,6 +16,7 @@ from stellar_sdk.exceptions import BaseHorizonError
 
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe, Bribe, MarketKey
 from aquarius_bribes.bribes.tasks import task_aggregate_bribes, load_market_key_details
+from aquarius_bribes.rewards.claim_loader import ClaimLoader
 from aquarius_bribes.rewards.eligibility import get_payable_votes
 from aquarius_bribes.rewards.models import AssetHolderBalanceSnapshot, ClaimableBalance, Payout, VoteSnapshot
 from aquarius_bribes.rewards.reward_payer import RewardPayer
@@ -214,7 +215,7 @@ class BribesTests(TestCase):
                 amount=Decimal(amount),
                 sponsor=owner,
                 paging_token='',
-                last_modified_time=timezone.now(),
+                last_modified_time=snapshot_time,
                 last_modified_ledger=1,
                 owner=owner,
             )
@@ -604,7 +605,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (3 + 1))  # 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 14)
@@ -798,7 +799,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (10 + 3 + 1 + 1))  # 10 votes + 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 15)
@@ -960,7 +961,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(ClaimableBalance.objects.filter(claimants__destination=market_key.market_key).count(), 1)
         self.assertEqual(ClaimableBalance.objects.filter(
@@ -1162,7 +1163,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (10 + 3 + 1 + 1))  # 10 votes + 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 15)
@@ -1508,7 +1509,7 @@ class BribesTests(TestCase):
                     }, votes_2))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (10 + 3 + 1 + 1) * 2)  # 10 votes + 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 36)  # 20 true votes + 2 votes from delegate owner + 2 delegations + 6 * 2 (6 delegators and 2 markets)
@@ -2700,3 +2701,139 @@ class RewardPayerResilienceTests(TestCase):
         self.assertEqual(payout.status, Payout.STATUS_SUCCESS)
         self.assertEqual(payout.message, "reverified_after_timeout")
 
+
+ICE_ISSUER = 'GAXSGZ2JM3LNWOO4WRGADISNMWO4HQLG4QBGUZRKH5ZHL3EQBGX73ICE'
+DELEGATE_MARKER = 'GA5BS7XXXAQUARIUSXXXICEXXXVOTEDELEGATIONXXXPOWEREDBYAQUA'
+UPVOTE_ICE = Asset('upvoteICE', ICE_ISSUER)
+DELEGATED_ICE = Asset('dICE', ICE_ISSUER)
+
+
+@override_settings(DELEGATABLE_ASSETS=[(UPVOTE_ICE, DELEGATED_ICE)], DELEGATE_MARKER=DELEGATE_MARKER)
+class DelegationSnapshotTests(TestCase):
+    def setUp(self):
+        self.snapshot_time = timezone.now().replace(minute=0, second=0, microsecond=0)
+        self.market_key = MarketKey.objects.create(market_key=Keypair.random().public_key).market_key
+        self.delegate = Keypair.random().public_key
+        self.balance_number = 0
+
+    def _horizon_time(self, value):
+        return value.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    def _record(self, asset, amount, sponsor, last_modified_time, claimants):
+        self.balance_number += 1
+        balance_id = '00000000{0:064x}'.format(self.balance_number)
+        return {
+            'id': balance_id,
+            'asset': '{0}:{1}'.format(asset.code, asset.issuer),
+            'amount': amount,
+            'sponsor': sponsor,
+            'last_modified_ledger': 60500000 + self.balance_number,
+            'last_modified_time': last_modified_time,
+            'claimants': claimants,
+            'flags': {'clawback_enabled': True},
+            'paging_token': '{0}-{1}'.format(60500000 + self.balance_number, balance_id),
+        }
+
+    def _owner_claimant(self, owner):
+        unlock_time = self.snapshot_time + timedelta(days=30)
+        return {
+            'destination': owner,
+            'predicate': {
+                'not': {
+                    'abs_before': self._horizon_time(unlock_time),
+                    'abs_before_epoch': str(int(unlock_time.timestamp())),
+                },
+            },
+        }
+
+    def _locked_claimant(self, destination):
+        return {'destination': destination, 'predicate': {'not': {'unconditional': True}}}
+
+    def _load(self, asset, record):
+        ClaimLoader(asset)._process_claim(record)
+
+    def _delegate_vote(self, amount):
+        self._load(DELEGATED_ICE, self._record(
+            DELEGATED_ICE, amount, self.delegate,
+            self._horizon_time(self.snapshot_time - timedelta(days=3)),
+            [self._owner_claimant(self.delegate), self._locked_claimant(self.market_key)],
+        ))
+
+    def _delegation(self, owner, amount, sponsor, last_modified_time, claimants=None):
+        if claimants is None:
+            claimants = [
+                self._owner_claimant(owner),
+                self._locked_claimant(self.delegate),
+                self._locked_claimant(DELEGATE_MARKER),
+            ]
+        self._load(UPVOTE_ICE, self._record(UPVOTE_ICE, amount, sponsor, last_modified_time, claimants))
+
+    def _old_delegations(self):
+        old_time = self._horizon_time(self.snapshot_time - timedelta(days=18))
+        delegator_1 = Keypair.random().public_key
+        delegator_2 = Keypair.random().public_key
+        self._delegation(delegator_1, '200.0000000', ICE_ISSUER, old_time)
+        self._delegation(delegator_2, '100.0000000', delegator_2, old_time)
+        return delegator_1, delegator_2
+
+    def _split(self):
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            return [{'voting_account': self.delegate, 'votes_value': '300.0000000'}]
+
+        with mock.patch.object(VotesLoader, '_get_page', new=vote_page):
+            VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        return {
+            vote.voting_account: vote.votes_value
+            for vote in VoteSnapshot.objects.filter(market_key=self.market_key, is_delegated=True)
+        }
+
+    def test_delegate_vote_is_split_across_delegations_written_before_snapshot_time(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_created_by_its_owner_after_snapshot_time_is_left_out(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        late_delegator = Keypair.random().public_key
+        self._delegation(
+            late_delegator, '150.0000000', late_delegator,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=90)),
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_rewritten_by_asset_issuer_after_snapshot_time_is_left_out(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=4)),
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_without_modification_time_is_kept(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        old_delegator = Keypair.random().public_key
+        self._delegation(old_delegator, '100.0000000', old_delegator, None)
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('150.0000000'),
+            delegator_2: Decimal('75.0000000'),
+            old_delegator: Decimal('75.0000000'),
+        })
