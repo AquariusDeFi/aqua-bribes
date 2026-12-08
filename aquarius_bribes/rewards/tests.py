@@ -2704,6 +2704,14 @@ class RewardPayerResilienceTests(TestCase):
         self.assertEqual(payout.status, Payout.STATUS_SUCCESS)
         self.assertEqual(payout.message, "reverified_after_timeout")
 
+    def _active_bribes_in_order(self, ordering):
+        # task_pay_rewards iterates an unordered queryset; each test runs with both orders.
+        filter_bribes = AggregatedByAssetBribe.objects.filter
+        return mock.patch(
+            'aquarius_bribes.rewards.tasks.AggregatedByAssetBribe.objects.filter',
+            side_effect=lambda *args, **kwargs: filter_bribes(*args, **kwargs).order_by(ordering),
+        )
+
     def test_pay_rewards_skips_bribe_with_nothing_to_pay_and_pays_the_others(self):
         snapshot_date = timezone.now().date()
         empty_market = self._make_market()
@@ -2713,11 +2721,14 @@ class RewardPayerResilienceTests(TestCase):
         for market in (empty_market, paid_market):
             self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
 
-        with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
-            with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
-                task_pay_rewards()
+        for ordering in ('pk', '-pk'):
+            with self.subTest(ordering=ordering):
+                with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+                    with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
+                        with self._active_bribes_in_order(ordering):
+                            task_pay_rewards()
 
-        self.assertEqual([c.args[0] for c in payer_class.call_args_list], [paid_bribe])
+                self.assertEqual([c.args[0] for c in payer_class.call_args_list], [paid_bribe])
 
     def test_pay_rewards_error_in_one_bribe_does_not_stop_the_others(self):
         snapshot_date = timezone.now().date()
@@ -2728,19 +2739,25 @@ class RewardPayerResilienceTests(TestCase):
         for market in (failing_market, paid_market):
             self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
 
+        payers = {}
+
         def payer_for(bribe, *args, **kwargs):
-            payer = mock.Mock()
+            payer = payers[bribe.pk] = mock.Mock()
             if bribe == failing_bribe:
                 payer.pay_reward.side_effect = RuntimeError('payment failed')
             return payer
 
-        with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
-            with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer', side_effect=payer_for) as payer_class:
-                with mock.patch('aquarius_bribes.rewards.tasks.sentry_sdk', create=True) as sentry:
-                    task_pay_rewards()
+        for ordering in ('pk', '-pk'):
+            with self.subTest(ordering=ordering):
+                with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+                    with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer', side_effect=payer_for) as payer_class:
+                        with mock.patch('aquarius_bribes.rewards.tasks.sentry_sdk', create=True) as sentry:
+                            with self._active_bribes_in_order(ordering):
+                                task_pay_rewards()
 
-        self.assertEqual([c.args[0] for c in payer_class.call_args_list], [failing_bribe, paid_bribe])
-        sentry.capture_exception.assert_called_once()
+                self.assertCountEqual([c.args[0] for c in payer_class.call_args_list], [failing_bribe, paid_bribe])
+                payers[paid_bribe.pk].pay_reward.assert_called_once()
+                sentry.capture_exception.assert_called_once()
 
     def test_pay_rewards_stops_at_time_limit(self):
         snapshot_date = timezone.now().date()
@@ -2751,13 +2768,16 @@ class RewardPayerResilienceTests(TestCase):
         for market in (first_market, second_market):
             self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
 
-        with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
-            with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
-                payer_class.return_value.pay_reward.side_effect = SoftTimeLimitExceeded()
-                with self.assertRaises(SoftTimeLimitExceeded):
-                    task_pay_rewards()
+        for ordering in ('pk', '-pk'):
+            with self.subTest(ordering=ordering):
+                with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+                    with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
+                        payer_class.return_value.pay_reward.side_effect = SoftTimeLimitExceeded()
+                        with self._active_bribes_in_order(ordering):
+                            with self.assertRaises(SoftTimeLimitExceeded):
+                                task_pay_rewards()
 
-        self.assertEqual(payer_class.call_count, 1)
+                self.assertEqual(payer_class.call_count, 1)
 
 
 ICE_ISSUER = 'GAXSGZ2JM3LNWOO4WRGADISNMWO4HQLG4QBGUZRKH5ZHL3EQBGX73ICE'
@@ -3057,3 +3077,50 @@ class DelegationSnapshotTests(TestCase):
 
         self.assertEqual([record.levelname for record in records], ['INFO', 'ERROR'])
         self.assertIn('by asset issuer: 51 balances, 0.0000051 (0.00%)', records[1].getMessage())
+
+    def test_delegated_part_is_not_paid_when_every_delegation_is_left_out(self):
+        self._delegate_vote('300.0000000')
+        written = self._horizon_time(self.snapshot_time + timedelta(seconds=4))
+        owner = Keypair.random().public_key
+        self._delegation(owner, '200.0000000', owner, written)
+        self._delegation(Keypair.random().public_key, '100.0000000', ICE_ISSUER, written)
+        other_voter = Keypair.random().public_key
+
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            return [
+                {'voting_account': self.delegate, 'votes_value': '400.0000000'},
+                {'voting_account': other_voter, 'votes_value': '100.0000000'},
+            ]
+
+        with mock.patch.object(VotesLoader, '_get_page', new=vote_page):
+            VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        # The delegate's vote is stored whole as a has_delegation row, which is never paid; the part above
+        # its delegated votes is its own vote. No delegator row is created, so the delegated part is not paid
+        # and the bribe is shared among the other payable votes of the market.
+        self.assertCountEqual(
+            VoteSnapshot.objects.filter(market_key=self.market_key).values_list(
+                'voting_account', 'votes_value', 'has_delegation', 'is_delegated',
+            ),
+            [
+                (self.delegate, Decimal('400.0000000'), True, False),
+                (self.delegate, Decimal('100.0000000'), False, False),
+                (other_voter, Decimal('100.0000000'), False, False),
+            ],
+        )
+        bribe = AggregatedByAssetBribe.objects.create(
+            market_key_id=self.market_key,
+            asset_code=Asset.native().code,
+            asset_issuer='',
+            start_at=self.snapshot_time - timedelta(days=1),
+            stop_at=self.snapshot_time + timedelta(days=6),
+            total_reward_amount=Decimal('700'),
+        )
+        votes, total_votes = get_payable_votes(bribe, self.snapshot_time.date())
+        self.assertCountEqual(
+            votes.values_list('voting_account', 'votes_value'),
+            [(self.delegate, Decimal('100.0000000')), (other_voter, Decimal('100.0000000'))],
+        )
+        self.assertEqual(total_votes, Decimal('200.0000000'))
