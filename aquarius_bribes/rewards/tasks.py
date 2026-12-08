@@ -8,6 +8,8 @@ from django.conf import settings
 from django.core.cache import cache
 from django.utils import timezone
 
+import sentry_sdk
+from billiard.exceptions import SoftTimeLimitExceeded
 from stellar_sdk import Asset
 
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe
@@ -153,17 +155,27 @@ def task_pay_rewards(snapshot_time=None, reward_period=DEFAULT_REWARD_PERIOD):
         )
 
         for bribe in active_bribes:
-            reward_amount = bribe.daily_amount * Decimal(reward_period.total_seconds() / (24 * 3600))
-            votes, total_votes = get_payable_votes(
-                bribe,
-                snapshot_time.date(),
-                reward_amount=reward_amount,
-                asset_holder_cache=asset_holder_cache,
-            )
+            # Each bribe is paid on its own: an error in one is logged and the others are still paid.
+            try:
+                reward_amount = bribe.daily_amount * Decimal(reward_period.total_seconds() / (24 * 3600))
+                if reward_amount <= 0:
+                    continue
 
-            if votes.count() > 0:
-                reward_payer = RewardPayer(bribe, reward_wallet, bribe.asset, reward_amount, stop_at=stop_at)
-                reward_payer.pay_reward(votes, total_votes=total_votes)
+                votes, total_votes = get_payable_votes(
+                    bribe,
+                    snapshot_time.date(),
+                    reward_amount=reward_amount,
+                    asset_holder_cache=asset_holder_cache,
+                )
+
+                if votes.count() > 0:
+                    reward_payer = RewardPayer(bribe, reward_wallet, bribe.asset, reward_amount, stop_at=stop_at)
+                    reward_payer.pay_reward(votes, total_votes=total_votes)
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception as exc:
+                logger.exception('task_pay_rewards: bribe %s failed', bribe.pk)
+                sentry_sdk.capture_exception(exc)
     finally:
         # Only release the lock if we still own it — otherwise a stale
         # finally from a timed-out run could clear a key freshly acquired

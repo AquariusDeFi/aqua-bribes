@@ -10,6 +10,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 import requests
+from billiard.exceptions import SoftTimeLimitExceeded
 from constance import config
 from stellar_sdk import Asset, Claimant, ClaimPredicate, Keypair, Server, TransactionBuilder
 from stellar_sdk.exceptions import BaseHorizonError
@@ -2700,6 +2701,61 @@ class RewardPayerResilienceTests(TestCase):
         payout.refresh_from_db()
         self.assertEqual(payout.status, Payout.STATUS_SUCCESS)
         self.assertEqual(payout.message, "reverified_after_timeout")
+
+    def test_pay_rewards_skips_bribe_with_nothing_to_pay_and_pays_the_others(self):
+        snapshot_date = timezone.now().date()
+        empty_market = self._make_market()
+        paid_market = self._make_market()
+        self._make_bribe(empty_market, asset_code=Asset.native().code, total=Decimal('0'))
+        paid_bribe = self._make_bribe(paid_market, asset_code=Asset.native().code)
+        for market in (empty_market, paid_market):
+            self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
+
+        with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+            with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
+                task_pay_rewards()
+
+        self.assertEqual([c.args[0] for c in payer_class.call_args_list], [paid_bribe])
+
+    def test_pay_rewards_error_in_one_bribe_does_not_stop_the_others(self):
+        snapshot_date = timezone.now().date()
+        failing_market = self._make_market()
+        paid_market = self._make_market()
+        failing_bribe = self._make_bribe(failing_market, asset_code=Asset.native().code)
+        paid_bribe = self._make_bribe(paid_market, asset_code=Asset.native().code)
+        for market in (failing_market, paid_market):
+            self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
+
+        def payer_for(bribe, *args, **kwargs):
+            payer = mock.Mock()
+            if bribe == failing_bribe:
+                payer.pay_reward.side_effect = RuntimeError('payment failed')
+            return payer
+
+        with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+            with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer', side_effect=payer_for) as payer_class:
+                with mock.patch('aquarius_bribes.rewards.tasks.sentry_sdk', create=True) as sentry:
+                    task_pay_rewards()
+
+        self.assertEqual([c.args[0] for c in payer_class.call_args_list], [failing_bribe, paid_bribe])
+        sentry.capture_exception.assert_called_once()
+
+    def test_pay_rewards_stops_at_time_limit(self):
+        snapshot_date = timezone.now().date()
+        first_market = self._make_market()
+        second_market = self._make_market()
+        self._make_bribe(first_market, asset_code=Asset.native().code)
+        self._make_bribe(second_market, asset_code=Asset.native().code)
+        for market in (first_market, second_market):
+            self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
+
+        with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+            with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
+                payer_class.return_value.pay_reward.side_effect = SoftTimeLimitExceeded()
+                with self.assertRaises(SoftTimeLimitExceeded):
+                    task_pay_rewards()
+
+        self.assertEqual(payer_class.call_count, 1)
 
 
 ICE_ISSUER = 'GAXSGZ2JM3LNWOO4WRGADISNMWO4HQLG4QBGUZRKH5ZHL3EQBGX73ICE'
