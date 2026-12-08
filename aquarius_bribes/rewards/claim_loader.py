@@ -86,6 +86,10 @@ class ClaimLoader(object):
                 owner = claimant['destination']
                 break
 
+        # Every balance in the snapshot has an owner: the claimant without the locked predicate.
+        if owner is None:
+            return None
+
         date = timezone.now()
         date = date.replace(hour=0, minute=0, second=0, microsecond=0)
         instance = ClaimableBalance.objects.filter(claimable_balance_id=claim['id'], loaded_at__gt=date).first()

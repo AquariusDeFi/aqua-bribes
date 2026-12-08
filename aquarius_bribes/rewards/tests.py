@@ -1,4 +1,5 @@
 import io
+import json
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from unittest import mock
@@ -2893,3 +2894,93 @@ class DelegationSnapshotTests(TestCase):
             delegator_2: Decimal('75.0000000'),
             old_delegator: Decimal('75.0000000'),
         })
+
+    def test_delegation_naming_a_second_locked_account_is_not_split_to(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        owner = Keypair.random().public_key
+        self._delegation(
+            owner, '300.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)),
+            claimants=[
+                self._owner_claimant(owner),
+                self._locked_claimant(self.delegate),
+                self._locked_claimant(Keypair.random().public_key),
+                self._locked_claimant(DELEGATE_MARKER),
+            ],
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_with_unlocked_marker_is_not_split_to(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        owner = Keypair.random().public_key
+        marker = self._owner_claimant(DELEGATE_MARKER)
+        self._delegation(
+            owner, '300.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)),
+            claimants=[self._owner_claimant(owner), self._locked_claimant(self.delegate), marker],
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_claim_snapshot_skips_balance_without_owner(self):
+        old_time = self._horizon_time(self.snapshot_time - timedelta(days=2))
+        without_owner = self._record(
+            UPVOTE_ICE, '50.0000000', ICE_ISSUER, old_time,
+            [self._locked_claimant(self.delegate), self._locked_claimant(DELEGATE_MARKER)],
+        )
+        owner = Keypair.random().public_key
+        with_owner = self._record(
+            UPVOTE_ICE, '70.0000000', owner, old_time,
+            [self._owner_claimant(owner), self._locked_claimant(self.delegate), self._locked_claimant(DELEGATE_MARKER)],
+        )
+        loader = ClaimLoader(UPVOTE_ICE)
+        loader._get_page = mock.Mock(side_effect=[[without_owner, with_owner], []])
+
+        loader.make_claim_spanshot()
+
+        self.assertEqual(
+            list(ClaimableBalance.objects.values_list('claimable_balance_id', 'owner')),
+            [(with_owner['id'], owner)],
+        )
+
+    def _tracker_response(self, status_code, body):
+        response = requests.Response()
+        response.status_code = status_code
+        response._content = body.encode()
+        response.url = 'https://voting-tracker.aqua.network/api/market-keys/{0}/votes/'.format(self.market_key)
+        return response
+
+    def test_votes_loading_stops_on_tracker_error(self):
+        pages = [
+            self._tracker_response(200, json.dumps({
+                'count': 1, 'results': [{'voting_account': Keypair.random().public_key, 'votes_value': '5'}],
+            })),
+            self._tracker_response(502, '{"detail": "Bad gateway"}'),
+        ]
+
+        with mock.patch('aquarius_bribes.rewards.votes_loader.requests.get', side_effect=pages):
+            with self.assertRaises(requests.HTTPError):
+                VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        self.assertFalse(VoteSnapshot.objects.exists())
+
+    def test_votes_loading_ends_at_page_past_the_end(self):
+        voter = Keypair.random().public_key
+        pages = [
+            self._tracker_response(200, json.dumps({
+                'count': 1, 'results': [{'voting_account': voter, 'votes_value': '5'}],
+            })),
+            self._tracker_response(404, '{"detail": "Invalid page."}'),
+        ]
+
+        with mock.patch('aquarius_bribes.rewards.votes_loader.requests.get', side_effect=pages):
+            VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        self.assertEqual(list(VoteSnapshot.objects.values_list('voting_account', flat=True)), [voter])

@@ -7,7 +7,7 @@ from django.db import IntegrityError, models
 import sentry_sdk
 import requests
 
-from aquarius_bribes.rewards.models import ClaimableBalance, VoteSnapshot
+from aquarius_bribes.rewards.models import ClaimableBalance, Claimant, VoteSnapshot
 from aquarius_bribes.rewards.utils import _get_not_unconditinal_predicate
 from aquarius_bribes.utils.assets import get_asset_string, parse_asset_string
 
@@ -24,6 +24,10 @@ class VotesLoader(object):
                 self.base_url, self.market_key, page_limit, self.snapshot_time.strftime("%s"), page,
             )
         )
+        # The tracker answers 404 for a page past the end of the list.
+        if response.status_code == 404:
+            return []
+        response.raise_for_status()
         return response.json().get('results', [])
 
     def process_vote(self, vote):
@@ -80,15 +84,26 @@ class VotesLoader(object):
 
         asset_filter = self._get_delegatable_asset_filter()
 
+        locked_predicate = _get_not_unconditinal_predicate()
+        # A delegation names exactly one locked account besides the locked delegation marker.
+        other_locked_claimants = Claimant.objects.filter(
+            claimable_balance=models.OuterRef('pk'), raw_predicate=locked_predicate,
+        ).exclude(destination__in=[voting_account, settings.DELEGATE_MARKER])
+
         date = self.snapshot_time.replace(hour=0)
         delegated_votes = ClaimableBalance.objects.filter(
             loaded_at__gte=date, loaded_at__lt=date + timedelta(days=1),
         ).filter(
-            claimants__raw_predicate=_get_not_unconditinal_predicate(),
+            claimants__raw_predicate=locked_predicate,
             claimants__destination=voting_account
         ).filter(
             asset_filter,
-        ).filter(claimants__destination=settings.DELEGATE_MARKER).exclude(
+        ).filter(
+            claimants__raw_predicate=locked_predicate,
+            claimants__destination=settings.DELEGATE_MARKER,
+        ).exclude(
+            models.Exists(other_locked_claimants),
+        ).exclude(
             # The delegate's vote is taken as of snapshot_time, so it is split only across
             # balances last written by then. Balances without a time (Horizon has none for
             # some old ones) stay in.
