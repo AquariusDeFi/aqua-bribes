@@ -126,7 +126,13 @@ def task_load_votes(snapshot_time=None):
         snapshot_time = snapshot_time.replace(minute=0, second=0, microsecond=0)
 
     task_make_claims_snapshot()
-    log_delegations_written_after_snapshot(snapshot_time)
+    # The log is informational; an error in it does not stop the vote snapshot.
+    try:
+        log_delegations_written_after_snapshot(snapshot_time)
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception:
+        logger.exception('task_load_votes: logging delegation balances written after snapshot time failed')
 
     markets_with_active_bribes = AggregatedByAssetBribe.objects.filter(
         start_at__lte=snapshot_time, stop_at__gt=snapshot_time,

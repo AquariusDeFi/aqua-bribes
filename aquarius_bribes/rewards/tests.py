@@ -3124,3 +3124,42 @@ class DelegationSnapshotTests(TestCase):
             [(self.delegate, Decimal('100.0000000')), (other_voter, Decimal('100.0000000'))],
         )
         self.assertEqual(total_votes, Decimal('200.0000000'))
+
+    def _load_votes_with_failing_split_log(self, error):
+        AggregatedByAssetBribe.objects.create(
+            market_key_id=self.market_key,
+            asset_code=Asset.native().code,
+            asset_issuer='',
+            start_at=self.snapshot_time - timedelta(days=1),
+            stop_at=self.snapshot_time + timedelta(days=6),
+            total_reward_amount=Decimal('700'),
+        )
+        voter = Keypair.random().public_key
+
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            return [{'voting_account': voter, 'votes_value': '100.0000000'}]
+
+        with mock.patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'):
+            with mock.patch(
+                'aquarius_bribes.rewards.tasks.log_delegations_written_after_snapshot', side_effect=error,
+            ):
+                with mock.patch.object(VotesLoader, '_get_page', new=vote_page):
+                    task_load_votes(snapshot_time=self.snapshot_time)
+        return voter
+
+    def test_load_votes_continues_when_split_log_fails(self):
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='ERROR'):
+            voter = self._load_votes_with_failing_split_log(RuntimeError('aggregate failed'))
+
+        self.assertEqual(
+            list(VoteSnapshot.objects.filter(market_key=self.market_key).values_list('voting_account', 'votes_value')),
+            [(voter, Decimal('100.0000000'))],
+        )
+
+    def test_load_votes_stops_at_time_limit_in_split_log(self):
+        with self.assertRaises(SoftTimeLimitExceeded):
+            self._load_votes_with_failing_split_log(SoftTimeLimitExceeded())
+
+        self.assertFalse(VoteSnapshot.objects.exists())
