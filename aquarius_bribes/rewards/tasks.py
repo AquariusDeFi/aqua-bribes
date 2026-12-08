@@ -35,9 +35,13 @@ LOAD_VOTES_TASK_TTL = 60 * 60 * 2
 LOAD_TRUSTORS_TASK_TTL = 60 * 60 * 10
 PAY_REWARDS_TASK_TTL = int(PAYREWARD_TIME_LIMIT.total_seconds()) + 60 * 5
 
-# Above either limit, the delegation balances the asset issuer wrote after the snapshot time are logged as an error.
-DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_COUNT = 50
-DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_SHARE = Decimal('0.02')
+# The snapshot keeps clear of the top of the hour, when delegation balances are rewritten.
+VOTES_SNAPSHOT_MINUTE = 10
+VOTES_SNAPSHOT_READ_DELAY = timedelta(minutes=2)
+# While the asset issuer rewrote delegation balances after the snapshot time, the snapshot is retaken
+# at least this much later, up to the attempt limit.
+VOTES_SNAPSHOT_RETAKE_STEP = timedelta(minutes=5)
+VOTES_SNAPSHOT_MAX_ATTEMPTS = 4
 
 
 @celery_app.task(ignore_result=True)
@@ -62,7 +66,11 @@ def task_make_claims_snapshot():
 
 
 def log_delegations_written_after_snapshot(snapshot_time):
-    """Log today's delegation balances last written after snapshot_time; the delegated split leaves them out."""
+    """
+    Log today's delegation balances last written after snapshot_time; the delegated split leaves them out.
+
+    Returns the number and amount of those written by the asset issuer.
+    """
     day = snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
     asset_filter = models.Q()
     for asset, _ in settings.DELEGATABLE_ASSETS:
@@ -97,42 +105,78 @@ def log_delegations_written_after_snapshot(snapshot_time):
         snapshot_time.isoformat(), issuer_part, totals['other_count'], other_amount,
         '{0:.2f}%'.format(other_share * 100), delegated,
     )
-    if (
-        totals['issuer_count'] > DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_COUNT
-        or issuer_share > DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_SHARE
-    ):
-        logger.error(
-            'Delegation balances written by the asset issuer after snapshot time %s are above %s balances '
-            'or %s of the delegated amount and are left out of the delegated split: %s',
-            snapshot_time.isoformat(), DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_COUNT,
-            '{0:.0%}'.format(DELEGATIONS_AFTER_SNAPSHOT_MAX_ISSUER_SHARE), issuer_part,
-        )
+    return totals['issuer_count'], issuer_amount
+
+
+def schedule_votes_snapshot(snapshot_time, attempt):
+    task_load_votes.apply_async(
+        kwargs={'snapshot_time': snapshot_time, 'attempt': attempt},
+        eta=snapshot_time + VOTES_SNAPSHOT_READ_DELAY,
+    )
+
+
+def get_votes_snapshot_time(now):
+    """Snapshot time for a snapshot triggered at now: minute VOTES_SNAPSHOT_MINUTE of the hour, or now if later."""
+    return max(now.replace(minute=VOTES_SNAPSHOT_MINUTE, second=0, microsecond=0), now.replace(second=0, microsecond=0))
+
+
+def start_votes_snapshot():
+    # The flag covers the wait before the first attempt and every retake until the last attempt finishes.
+    cache.set(LOAD_VOTES_TASK_ACTIVE_KEY, True, LOAD_VOTES_TASK_TTL)
+    schedule_votes_snapshot(get_votes_snapshot_time(timezone.now()), attempt=1)
 
 
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 20, time_limit=60 * 30)
 def task_run_load_votes():
     hour = random.randint(0, 22)
-    task_load_votes.apply_async(countdown=int(hour * timedelta(hours=1).total_seconds()))
+    schedule_votes_snapshot(get_votes_snapshot_time(timezone.now() + timedelta(hours=hour)), attempt=1)
 
     task_make_trustees_snapshot.delay()
 
 
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 60 * 1, time_limit=60 * (60 * 1 + 5))
-def task_load_votes(snapshot_time=None):
+def task_load_votes(snapshot_time=None, attempt=None):
+    """
+    Take the vote snapshot at snapshot_time.
+
+    A scheduled snapshot passes its attempt number: an attempt that finds delegation balances written by the
+    asset issuer after snapshot_time loads no votes and schedules the next attempt with a later time, up to
+    VOTES_SNAPSHOT_MAX_ATTEMPTS. Without an attempt number the snapshot is taken in this one call.
+    """
     cache.set(LOAD_VOTES_TASK_ACTIVE_KEY, True, LOAD_VOTES_TASK_TTL)
 
     if snapshot_time is None:
-        snapshot_time = timezone.now()
-        snapshot_time = snapshot_time.replace(minute=0, second=0, microsecond=0)
+        snapshot_time = (timezone.now() - VOTES_SNAPSHOT_READ_DELAY).replace(second=0, microsecond=0)
 
     task_make_claims_snapshot()
-    # The log is informational; an error in it does not stop the vote snapshot.
+    # An error in the count is logged and the votes are loaded at this time.
     try:
-        log_delegations_written_after_snapshot(snapshot_time)
+        issuer_count, issuer_amount = log_delegations_written_after_snapshot(snapshot_time)
     except SoftTimeLimitExceeded:
         raise
     except Exception:
         logger.exception('task_load_votes: logging delegation balances written after snapshot time failed')
+        issuer_count, issuer_amount = 0, Decimal(0)
+
+    if issuer_count and attempt is not None and attempt < VOTES_SNAPSHOT_MAX_ATTEMPTS:
+        next_snapshot_time = max(
+            snapshot_time + VOTES_SNAPSHOT_RETAKE_STEP, timezone.now().replace(second=0, microsecond=0),
+        )
+        logger.warning(
+            'Delegation balances written by the asset issuer after snapshot time %s: %s balances, %s; '
+            'vote snapshot attempt %s of %s is retaken at %s',
+            snapshot_time.isoformat(), issuer_count, issuer_amount, attempt, VOTES_SNAPSHOT_MAX_ATTEMPTS,
+            next_snapshot_time.isoformat(),
+        )
+        schedule_votes_snapshot(next_snapshot_time, attempt=attempt + 1)
+        return
+
+    if issuer_count:
+        logger.error(
+            'Delegation balances written by the asset issuer after snapshot time %s: %s balances, %s; '
+            'they are left out of the delegated split',
+            snapshot_time.isoformat(), issuer_count, issuer_amount,
+        )
 
     markets_with_active_bribes = AggregatedByAssetBribe.objects.filter(
         start_at__lte=snapshot_time, stop_at__gt=snapshot_time,

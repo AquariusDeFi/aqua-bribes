@@ -5,24 +5,31 @@ from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from unittest import mock
 
 from django.conf import settings
+from django.core.cache import cache
 from django.core.management import CommandError, call_command
 from django.db import models
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from rest_framework.test import APIClient
+
 import requests
 from billiard.exceptions import SoftTimeLimitExceeded
 from constance import config
+from kombu.serialization import dumps, loads, prepare_accept_content
 from stellar_sdk import Asset, Claimant, ClaimPredicate, Keypair, Server, TransactionBuilder
 from stellar_sdk.exceptions import BaseHorizonError
 
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe, Bribe, MarketKey
 from aquarius_bribes.bribes.tasks import task_aggregate_bribes, load_market_key_details
+from aquarius_bribes.rewards.api import RunVotesSnapshotAPIView
 from aquarius_bribes.rewards.claim_loader import ClaimLoader
 from aquarius_bribes.rewards.eligibility import get_payable_votes
 from aquarius_bribes.rewards.models import AssetHolderBalanceSnapshot, ClaimableBalance, Payout, VoteSnapshot
 from aquarius_bribes.rewards.reward_payer import RewardPayer
 from aquarius_bribes.rewards.tasks import (
+    LOAD_VOTES_TASK_ACTIVE_KEY,
+    VOTES_SNAPSHOT_READ_DELAY,
     task_load_votes,
     task_make_claims_snapshot,
     task_make_trustees_snapshot,
@@ -30,6 +37,7 @@ from aquarius_bribes.rewards.tasks import (
 )
 from aquarius_bribes.rewards.utils import SecuredWallet
 from aquarius_bribes.rewards.votes_loader import VotesLoader
+from aquarius_bribes.taskapp import app as celery_app
 from aquarius_bribes.utils.assets import get_asset_string
 
 random_asset_issuer = Keypair.random()
@@ -3034,8 +3042,10 @@ class DelegationSnapshotTests(TestCase):
 
     def _load_votes_logs(self):
         with mock.patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'):
-            with self.assertLogs('aquarius_bribes.rewards.tasks', level='INFO') as logs:
-                task_load_votes(snapshot_time=self.snapshot_time)
+            with mock.patch('aquarius_bribes.rewards.tasks.task_load_votes.apply_async') as apply_async:
+                with self.assertLogs('aquarius_bribes.rewards.tasks', level='INFO') as logs:
+                    task_load_votes(snapshot_time=self.snapshot_time)
+        apply_async.assert_not_called()
         return logs.records
 
     def _delegations_written_after_snapshot(self, count, amount, by_issuer):
@@ -3052,31 +3062,24 @@ class DelegationSnapshotTests(TestCase):
 
         records = self._load_votes_logs()
 
-        self.assertEqual([record.levelname for record in records], ['INFO'])
+        self.assertEqual([record.levelname for record in records], ['INFO', 'ERROR'])
         message = records[0].getMessage()
         self.assertIn('by asset issuer: 50 balances, 10.0000000 (0.66%)', message)
         self.assertIn('by others: 1 balances, 500.0000000 (33.11%)', message)
         self.assertIn('delegated total 1510.0000000', message)
+        self.assertIn('by the asset issuer after snapshot time {0}: 50 balances, 10.0000000'.format(
+            self.snapshot_time.isoformat(),
+        ), records[1].getMessage())
 
-    def test_load_votes_logs_error_when_issuer_written_share_exceeds_limit(self):
+    def test_load_votes_logs_only_info_without_issuer_written_delegations(self):
         owner = Keypair.random().public_key
         self._delegation(owner, '1000.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)))
-        self._delegations_written_after_snapshot(1, '50.0000000', by_issuer=True)
+        self._delegations_written_after_snapshot(1, '500.0000000', by_issuer=False)
 
         records = self._load_votes_logs()
 
-        self.assertEqual([record.levelname for record in records], ['INFO', 'ERROR'])
-        self.assertIn('by asset issuer: 1 balances, 50.0000000 (4.76%)', records[1].getMessage())
-
-    def test_load_votes_logs_error_when_issuer_written_count_exceeds_limit(self):
-        owner = Keypair.random().public_key
-        self._delegation(owner, '1000.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)))
-        self._delegations_written_after_snapshot(51, '0.0000001', by_issuer=True)
-
-        records = self._load_votes_logs()
-
-        self.assertEqual([record.levelname for record in records], ['INFO', 'ERROR'])
-        self.assertIn('by asset issuer: 51 balances, 0.0000051 (0.00%)', records[1].getMessage())
+        self.assertEqual([record.levelname for record in records], ['INFO'])
+        self.assertIn('by asset issuer: 0 balances, 0 (0.00%)', records[0].getMessage())
 
     def test_delegated_part_is_not_paid_when_every_delegation_is_left_out(self):
         self._delegate_vote('300.0000000')
@@ -3162,4 +3165,198 @@ class DelegationSnapshotTests(TestCase):
         with self.assertRaises(SoftTimeLimitExceeded):
             self._load_votes_with_failing_split_log(SoftTimeLimitExceeded())
 
+        self.assertFalse(VoteSnapshot.objects.exists())
+
+    def _scheduled_snapshot(self):
+        """Collect scheduled attempts with their arguments as the Celery serializer delivers them."""
+        self.addCleanup(cache.delete, LOAD_VOTES_TASK_ACTIVE_KEY)
+        AggregatedByAssetBribe.objects.create(
+            market_key_id=self.market_key,
+            asset_code=Asset.native().code,
+            asset_issuer='',
+            start_at=self.snapshot_time - timedelta(days=1),
+            stop_at=self.snapshot_time + timedelta(days=6),
+            total_reward_amount=Decimal('700'),
+        )
+        self.scheduled = []
+        self.read_times = []
+
+        def schedule(kwargs, eta):
+            content_type, encoding, body = dumps(kwargs, serializer=celery_app.conf.task_serializer)
+            delivered = loads(
+                body, content_type, encoding, accept=prepare_accept_content(celery_app.conf.accept_content),
+            )
+            self.scheduled.append((delivered, eta))
+
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            self.read_times.append(loader.snapshot_time)
+            return [{'voting_account': self.delegate, 'votes_value': '300.0000000'}]
+
+        for patcher in (
+            mock.patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'),
+            mock.patch('aquarius_bribes.rewards.tasks.task_load_votes.apply_async', side_effect=schedule),
+            mock.patch.object(VotesLoader, '_get_page', new=vote_page),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        timezone_patcher = mock.patch('aquarius_bribes.rewards.tasks.timezone')
+        self.tasks_timezone = timezone_patcher.start()
+        self.addCleanup(timezone_patcher.stop)
+
+    def _run_next_attempt(self):
+        kwargs, eta = self.scheduled.pop(0)
+        self.assertIsNotNone(kwargs['snapshot_time'].tzinfo)
+        self.assertEqual(eta, kwargs['snapshot_time'] + VOTES_SNAPSHOT_READ_DELAY)
+        self.tasks_timezone.now.return_value = eta
+        task_load_votes(**kwargs)
+        return kwargs
+
+    def _delegated_split(self):
+        return dict(VoteSnapshot.objects.filter(market_key=self.market_key, is_delegated=True).values_list(
+            'voting_account', 'votes_value',
+        ))
+
+    def test_snapshot_is_retaken_when_asset_issuer_rewrote_delegations_after_snapshot_time(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        rewritten_delegator = Keypair.random().public_key
+        self._delegation(
+            rewritten_delegator, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=4)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='WARNING') as logs:
+            self._run_next_attempt()
+
+        self.assertEqual([record.levelname for record in logs.records], ['WARNING'])
+        self.assertIn('150.0000000; vote snapshot attempt 1 of 4', logs.records[0].getMessage())
+        self.assertFalse(VoteSnapshot.objects.exists())
+        self.assertTrue(cache.get(LOAD_VOTES_TASK_ACTIVE_KEY))
+        retake_time = self.snapshot_time + timedelta(minutes=5)
+        self.assertEqual(self.scheduled, [
+            ({'snapshot_time': retake_time, 'attempt': 2}, retake_time + VOTES_SNAPSHOT_READ_DELAY),
+        ])
+
+        self._run_next_attempt()
+
+        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.read_times, [retake_time])
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('133.3333333'),
+            delegator_2: Decimal('66.6666666'),
+            rewritten_delegator: Decimal('100.0000000'),
+        })
+        self.assertEqual(VoteSnapshot.objects.filter(market_key=self.market_key, has_delegation=True).count(), 1)
+        self.assertFalse(cache.get(LOAD_VOTES_TASK_ACTIVE_KEY))
+
+    def test_snapshot_loads_votes_on_last_attempt_while_asset_issuer_rewrites_delegations(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(hours=1)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='WARNING') as logs:
+            attempts = []
+            while self.scheduled:
+                attempts.append(self._run_next_attempt())
+
+        self.assertEqual(attempts, [
+            {'snapshot_time': self.snapshot_time + timedelta(minutes=5 * number), 'attempt': number + 1}
+            for number in range(4)
+        ])
+        self.assertEqual([record.levelname for record in logs.records], ['WARNING', 'WARNING', 'WARNING', 'ERROR'])
+        last_time = self.snapshot_time + timedelta(minutes=15)
+        self.assertEqual(self.read_times, [last_time])
+        self.assertIn(last_time.isoformat(), logs.records[3].getMessage())
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+        self.assertFalse(cache.get(LOAD_VOTES_TASK_ACTIVE_KEY))
+
+    def test_snapshot_is_not_retaken_for_delegation_written_by_its_owner_after_snapshot_time(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        late_delegator = Keypair.random().public_key
+        self._delegation(
+            late_delegator, '150.0000000', late_delegator,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=90)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='INFO') as logs:
+            self._run_next_attempt()
+
+        self.assertEqual([record.levelname for record in logs.records], ['INFO'])
+        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.read_times, [self.snapshot_time])
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_snapshot_is_not_retaken_when_counting_fails(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=4)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with mock.patch(
+            'aquarius_bribes.rewards.tasks.log_delegations_written_after_snapshot',
+            side_effect=RuntimeError('aggregate failed'),
+        ):
+            with self.assertLogs('aquarius_bribes.rewards.tasks', level='ERROR'):
+                self._run_next_attempt()
+
+        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.read_times, [self.snapshot_time])
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    @mock.patch.object(RunVotesSnapshotAPIView, 'authorization_token', 'snapshot-test-token')
+    def test_trigger_is_refused_between_attempts(self):
+        self._delegate_vote('300.0000000')
+        self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(hours=1)),
+        )
+        self._scheduled_snapshot()
+        client = APIClient()
+
+        def trigger(now):
+            self.tasks_timezone.now.return_value = now
+            return client.post('/api/take-votes-snapshot/', HTTP_AUTHORIZATION='Bearer snapshot-test-token')
+
+        self.assertEqual(trigger(self.snapshot_time + timedelta(minutes=3, seconds=20)).status_code, 200)
+        self.assertEqual(trigger(self.snapshot_time + timedelta(minutes=4)).status_code, 403)
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='WARNING'):
+            first = self._run_next_attempt()
+        self.assertEqual(first, {'snapshot_time': self.snapshot_time + timedelta(minutes=10), 'attempt': 1})
+
+        self.assertEqual(trigger(self.snapshot_time + timedelta(minutes=13)).status_code, 403)
+        self.assertEqual(len(self.scheduled), 1)
         self.assertFalse(VoteSnapshot.objects.exists())

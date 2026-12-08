@@ -8,7 +8,7 @@ from rest_framework.status import HTTP_200_OK, HTTP_401_UNAUTHORIZED, HTTP_403_F
 from rest_framework.views import APIView
 
 from aquarius_bribes.rewards.models import VoteSnapshot
-from aquarius_bribes.rewards.tasks import LOAD_VOTES_TASK_ACTIVE_KEY, task_load_votes
+from aquarius_bribes.rewards.tasks import LOAD_VOTES_TASK_ACTIVE_KEY, start_votes_snapshot
 
 
 class RunVotesSnapshotAPIView(APIView):
@@ -23,5 +23,5 @@ class RunVotesSnapshotAPIView(APIView):
         if in_progess or VoteSnapshot.objects.filter(snapshot_time=timezone.now().date()).exists():
             return Response(data={'message': 'Snapshot already exists'}, status=HTTP_403_FORBIDDEN)
 
-        task_load_votes.delay()
+        start_votes_snapshot()
         return Response(data={'message': 'Snapshot started'}, status=HTTP_200_OK)
