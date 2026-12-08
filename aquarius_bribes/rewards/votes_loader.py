@@ -24,9 +24,14 @@ class VotesLoader(object):
                 self.base_url, self.market_key, page_limit, self.snapshot_time.strftime("%s"), page,
             )
         )
-        # The tracker answers 404 for a page past the end of the list.
-        if response.status_code == 404:
-            return []
+        # The tracker answers 404 {"detail": "Invalid page."} for a page past the end of the list.
+        if response.status_code == 404 and page > 1:
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get('detail') == 'Invalid page.':
+                return []
         response.raise_for_status()
         return response.json().get('results', [])
 

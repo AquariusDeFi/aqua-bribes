@@ -2984,3 +2984,29 @@ class DelegationSnapshotTests(TestCase):
             VotesLoader(self.market_key, self.snapshot_time).load_votes()
 
         self.assertEqual(list(VoteSnapshot.objects.values_list('voting_account', flat=True)), [voter])
+
+    def test_votes_loading_raises_on_not_found_first_page(self):
+        for body in ('<html><body>Not Found</body></html>', '{"detail": "Invalid page."}'):
+            with self.subTest(body=body):
+                with mock.patch(
+                    'aquarius_bribes.rewards.votes_loader.requests.get',
+                    side_effect=[self._tracker_response(404, body)],
+                ):
+                    with self.assertRaises(requests.HTTPError):
+                        VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+    def test_votes_loading_raises_on_not_found_page_without_invalid_page_detail(self):
+        for body in ('<html><body>Not Found</body></html>', '{"detail": "Not found."}', '[]'):
+            with self.subTest(body=body):
+                pages = [
+                    self._tracker_response(200, json.dumps({
+                        'count': 1, 'results': [{'voting_account': Keypair.random().public_key, 'votes_value': '5'}],
+                    })),
+                    self._tracker_response(404, body),
+                ]
+
+                with mock.patch('aquarius_bribes.rewards.votes_loader.requests.get', side_effect=pages):
+                    with self.assertRaises(requests.HTTPError):
+                        VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+                self.assertFalse(VoteSnapshot.objects.exists())
