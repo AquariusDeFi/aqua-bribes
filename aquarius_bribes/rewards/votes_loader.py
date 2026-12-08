@@ -109,9 +109,8 @@ class VotesLoader(object):
         ).exclude(
             models.Exists(other_locked_claimants),
         ).exclude(
-            # The delegate's vote is taken as of snapshot_time, so it is split only across
-            # balances last written by then. Balances without a time (Horizon has none for
-            # some old ones) stay in.
+            # Only delegation balances last written at or before snapshot_time take part in the
+            # split. Balances without a time (Horizon has none for some old ones) take part too.
             last_modified_time__gt=self.snapshot_time,
         )
         total_delegated_votes = delegated_votes.aggregate(total_votes=models.Sum('amount'))['total_votes']

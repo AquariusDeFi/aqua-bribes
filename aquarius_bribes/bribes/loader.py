@@ -165,8 +165,8 @@ class BribesLoader(object):
         try:
             bribe.update_active_period()
         except OverflowError:
-            # The active period of an unlock time in the last days of year 9999 is past the
-            # largest date; such a balance cannot be claimed, so it is kept as an invalid bribe.
+            # An unlock time outside the supported date range cannot be claimed; the bribe is kept
+            # as invalid.
             bribe.unlock_time = bribe.start_at = bribe.stop_at = None
             bribe.status = Bribe.STATUS_INVALID
             bribe.message = '\n'.join(messages + ['Invalid predicate: unlock time out of range'])

@@ -209,7 +209,7 @@ def task_pay_rewards(snapshot_time=None, reward_period=DEFAULT_REWARD_PERIOD):
         )
 
         for bribe in active_bribes:
-            # Each bribe is paid on its own: an error in one is logged and the others are still paid.
+            # Each bribe is paid independently; an error in one is logged and the others are paid.
             try:
                 reward_amount = bribe.daily_amount * Decimal(reward_period.total_seconds() / (24 * 3600))
                 if reward_amount <= 0:
