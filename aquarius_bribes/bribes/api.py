@@ -28,17 +28,19 @@ class MarketKeyBribeListView(ListModelMixin, GenericAPIView):
 
     def get_queryset(self):
         timestamp = self.request.query_params.get(self.timestamp_param)
-        if timestamp:
-            try:
+        # The platform rejects some huge timestamps with OSError, and a timestamp
+        # near the end of year 9999 has a week that does not fit in a datetime.
+        try:
+            if timestamp:
                 timestamp = datetime.utcfromtimestamp(int(timestamp)).replace(tzinfo=timezone.utc)
-            except (ValueError, OverflowError):
-                raise ParseError()
-        else:
-            timestamp = timezone.now()
+            else:
+                timestamp = timezone.now()
 
-        start_at = timestamp - timedelta(days=timestamp.isoweekday() - 1)
-        start_at = start_at.replace(hour=0, minute=0, second=0, microsecond=0)
-        stop_at = start_at + Bribe.DEFAULT_DURATION
+            start_at = timestamp - timedelta(days=timestamp.isoweekday() - 1)
+            start_at = start_at.replace(hour=0, minute=0, second=0, microsecond=0)
+            stop_at = start_at + Bribe.DEFAULT_DURATION
+        except (ValueError, OverflowError, OSError):
+            raise ParseError()
 
         return MarketKey.objects.annotate(
             aqua_sum=Sum(
