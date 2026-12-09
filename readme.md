@@ -118,7 +118,9 @@ Project built using django framework, so setup is similar to generic django proj
 #### Setup environment variable
 ```
 echo 'export DATABASE_URL="postgres://username:password@localhost/aquarius_bribes"' > .env
+echo 'export BRIBE_WALLET_SIGNER="<secret key of your own testnet account>"' >> .env
 ```
+The development settings derive the bribe wallet address from `BRIBE_WALLET_SIGNER` and refuse to start without it.
 
 #### Migrate database
 `pipenv run python manage.py migrate --noinput`

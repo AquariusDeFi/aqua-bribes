@@ -55,6 +55,8 @@ skips schema setup and is noticeably faster.
   auto-starts the db service if it is not already up.
 - Tests write to `postgres://test:test@db/test` via `DATABASE_URL` injected by
   the compose file; no local Postgres needed.
+- The compose file uses `config.settings.test`, which generates a throwaway
+  `BRIBE_WALLET_SIGNER` per run, so no wallet variable is needed for tests.
 
 ## Bribe ingestion cursor rollout
 
