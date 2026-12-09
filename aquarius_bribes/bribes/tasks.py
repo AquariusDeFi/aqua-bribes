@@ -20,6 +20,9 @@ from aquarius_bribes.utils.soroban import get_token_symbol
 
 logger = logging.getLogger(__name__)
 
+# Connect and read timeouts, in seconds, for requests to the market keys tracker.
+MARKETKEYS_TRACKER_TIMEOUT = (5, 30)
+
 
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 30, time_limit=60 * 35)
 def task_load_bribes():
@@ -71,7 +74,7 @@ def load_market_key_details():
             url = "{}/api/market-keys/?account_id={}".format(
                 settings.MARKETKEYS_TRACKER_URL.rstrip('/'), market_key.market_key,
             )
-            response = requests.get(url)
+            response = requests.get(url, timeout=MARKETKEYS_TRACKER_TIMEOUT)
             key_info = response.json()['results'][0]
 
             if key_info['asset1'] and key_info['asset2']:
