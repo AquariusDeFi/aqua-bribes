@@ -516,6 +516,87 @@ class BribesTests(TestCase):
         self.assertEqual(Bribe.objects.first().status, Bribe.STATUS_PENDING)
 
 
+AGGREGATION_REWARD_ISSUER = Keypair.random().public_key
+
+
+@override_settings(REWARD_ASSET_CODE='AQUA', REWARD_ASSET_ISSUER=AGGREGATION_REWARD_ISSUER)
+class AggregateBribesTests(TestCase):
+    def setUp(self):
+        self.start_at = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=7)
+        self.stop_at = self.start_at + Bribe.DEFAULT_DURATION
+        self.market_1 = MarketKey.objects.create(market_key=Keypair.random().public_key)
+        self.market_2 = MarketKey.objects.create(market_key=Keypair.random().public_key)
+        self.xxx_issuer = Keypair.random().public_key
+
+    def _create_bribe(self, market_key, asset_code, asset_issuer, amount_for_bribes, amount_aqua):
+        balance_id = Keypair.random().public_key
+        return Bribe.objects.create(
+            status=Bribe.STATUS_ACTIVE,
+            market_key=market_key,
+            sponsor=Keypair.random().public_key,
+            amount=amount_for_bribes,
+            asset_code=asset_code,
+            asset_issuer=asset_issuer,
+            amount_for_bribes=amount_for_bribes,
+            amount_aqua=amount_aqua,
+            claimable_balance_id=balance_id,
+            paging_token=balance_id,
+            start_at=self.start_at,
+            stop_at=self.stop_at,
+        )
+
+    def _totals(self):
+        rows = AggregatedByAssetBribe.objects.filter(start_at=self.start_at, stop_at=self.stop_at)
+        return sorted(
+            (row.market_key_id, row.asset_code, row.asset_issuer, row.total_reward_amount) for row in rows
+        )
+
+    def test_second_run_for_the_same_week_keeps_one_row_per_key(self):
+        self._create_bribe(self.market_1, 'AQUA', AGGREGATION_REWARD_ISSUER, Decimal('99'), Decimal('1'))
+        self._create_bribe(self.market_1, 'XXX', self.xxx_issuer, Decimal('50'), Decimal('5'))
+        self._create_bribe(self.market_2, 'XXX', self.xxx_issuer, Decimal('30'), Decimal('3'))
+        expected = sorted([
+            (self.market_1.market_key, 'AQUA', AGGREGATION_REWARD_ISSUER, Decimal('105')),
+            (self.market_1.market_key, 'XXX', self.xxx_issuer, Decimal('50')),
+            (self.market_2.market_key, 'AQUA', AGGREGATION_REWARD_ISSUER, Decimal('3')),
+            (self.market_2.market_key, 'XXX', self.xxx_issuer, Decimal('30')),
+        ])
+
+        task_aggregate_bribes(self.start_at, self.stop_at)
+        self.assertEqual(self._totals(), expected)
+        first_run_pks = set(AggregatedByAssetBribe.objects.values_list('pk', flat=True))
+
+        task_aggregate_bribes(self.start_at, self.stop_at)
+
+        self.assertEqual(self._totals(), expected)
+        self.assertEqual(set(AggregatedByAssetBribe.objects.values_list('pk', flat=True)), first_run_pks)
+
+    def test_second_run_updates_the_total_in_place(self):
+        self._create_bribe(self.market_1, 'XXX', self.xxx_issuer, Decimal('50'), Decimal('5'))
+        self._create_bribe(self.market_2, 'XXX', self.xxx_issuer, Decimal('30'), Decimal('3'))
+        task_aggregate_bribes(self.start_at, self.stop_at)
+        row = AggregatedByAssetBribe.objects.get(market_key=self.market_1, asset_code='XXX')
+        row.aqua_total_reward_amount_equivalent = Decimal('5')
+        row.save()
+        aqua_row_pk = AggregatedByAssetBribe.objects.get(market_key=self.market_1, asset_code='AQUA').pk
+
+        self._create_bribe(self.market_1, 'XXX', self.xxx_issuer, Decimal('20'), Decimal('2'))
+        task_aggregate_bribes(self.start_at, self.stop_at)
+
+        self.assertEqual(AggregatedByAssetBribe.objects.count(), 4)
+        updated = AggregatedByAssetBribe.objects.get(market_key=self.market_1, asset_code='XXX')
+        self.assertEqual(updated.pk, row.pk)
+        self.assertEqual(updated.total_reward_amount, Decimal('70'))
+        self.assertEqual(updated.aqua_total_reward_amount_equivalent, Decimal('5'))
+        updated_aqua = AggregatedByAssetBribe.objects.get(market_key=self.market_1, asset_code='AQUA')
+        self.assertEqual(updated_aqua.pk, aqua_row_pk)
+        self.assertEqual(updated_aqua.total_reward_amount, Decimal('7'))
+        market_2_totals = AggregatedByAssetBribe.objects.filter(market_key=self.market_2).values_list(
+            'asset_code', 'total_reward_amount',
+        )
+        self.assertEqual(sorted(market_2_totals), [('AQUA', Decimal('3')), ('XXX', Decimal('30'))])
+
+
 class PayoutMemoTests(SimpleTestCase):
     """Payout memos must always be buildable: token `symbol()` is attacker-chosen."""
 
