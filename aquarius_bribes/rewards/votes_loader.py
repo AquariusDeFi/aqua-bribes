@@ -12,7 +12,7 @@ from aquarius_bribes.rewards.utils import _get_not_unconditinal_predicate
 from aquarius_bribes.utils.assets import get_asset_string, parse_asset_string
 
 # Connect and read timeouts, in seconds, for requests to the voting tracker.
-VOTING_TRACKER_TIMEOUT = (5, 30)
+VOTING_TRACKER_TIMEOUT = (5, 120)
 
 
 class VotesLoader(object):

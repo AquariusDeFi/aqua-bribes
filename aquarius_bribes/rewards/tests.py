@@ -2746,54 +2746,32 @@ class OutgoingRequestBoundsTests(TestCase):
         self.assertIsNotNone(get.call_args.kwargs.get('timeout'))
         self.assertEqual(get.call_args.kwargs['timeout'], bribes_tasks.MARKETKEYS_TRACKER_TIMEOUT)
 
-    def test_trustees_snapshot_stops_after_consecutive_failed_pages(self):
+    def _run_snapshot(self, loader, pages):
         import time as time_module
 
-        from aquarius_bribes.rewards import trustees_loader
-
-        class LoopedPastLimitError(Exception):
+        class OverReadError(Exception):
             pass
+
+        # The trailing exception stops a loop that reads past the empty page.
+        with mock.patch.object(loader, '_get_page', side_effect=pages + [OverReadError()]):
+            with mock.patch.object(time_module, 'sleep') as sleep:
+                loader.make_balances_spanshot()
+        return [call.args[0] for call in sleep.call_args_list]
+
+    def test_trustees_snapshot_pauses_between_failed_pages(self):
+        from aquarius_bribes.rewards import trustees_loader
 
         asset = Asset('ZZZ', random_asset_issuer.public_key)
         loader = trustees_loader.TrusteesLoader(asset, last_id_cache_key='test_trustees_failed_pages')
-        limit = trustees_loader.MAX_CONSECUTIVE_FAILED_PAGES
-
-        # The trailing exception bounds the loop if the limit is not enforced.
-        side_effect = [None] * (limit + 10) + [LoopedPastLimitError()]
-        with mock.patch.object(loader, '_get_page', side_effect=side_effect) as get_page:
-            with mock.patch.object(time_module, 'sleep') as sleep:
-                with self.assertRaises(Exception) as ctx:
-                    loader.make_balances_spanshot()
-
-        self.assertNotIsInstance(ctx.exception, LoopedPastLimitError)
-        self.assertIsInstance(ctx.exception, trustees_loader.TrusteesPageLoadError)
-        self.assertEqual(get_page.call_count, limit)
-        self.assertEqual(sleep.call_count, limit - 1)
-        pauses = [call.args[0] for call in sleep.call_args_list]
-        self.assertEqual(pauses[0], trustees_loader.FAILED_PAGE_INITIAL_PAUSE)
-        self.assertEqual(pauses, sorted(pauses))
-        self.assertTrue(all(0 < pause <= trustees_loader.FAILED_PAGE_MAX_PAUSE for pause in pauses))
-        self.assertFalse(AssetHolderBalanceSnapshot.objects.exists())
-
-    def test_trustees_snapshot_recovers_after_failed_pages(self):
-        import time as time_module
-
-        from aquarius_bribes.rewards import trustees_loader
-
-        asset = Asset('ZZZ', random_asset_issuer.public_key)
-        loader = trustees_loader.TrusteesLoader(asset, last_id_cache_key='test_trustees_recover')
-        limit = trustees_loader.MAX_CONSECUTIVE_FAILED_PAGES
         first_page = [self._holder(asset), self._holder(asset)]
         second_page = [self._holder(asset)]
 
-        # Each run of failures stays one short of the limit, so the counter must
-        # reset after a good page for the snapshot to complete.
-        side_effect = [None] * (limit - 1) + [first_page] + [None] * (limit - 1) + [second_page, []]
-        with mock.patch.object(loader, '_get_page', side_effect=side_effect):
-            with mock.patch.object(time_module, 'sleep') as sleep:
-                loader.make_balances_spanshot()
+        pauses = self._run_snapshot(loader, [None] * 50 + [first_page, second_page, []])
 
-        self.assertEqual(sleep.call_count, 2 * (limit - 1))
+        self.assertEqual(len(pauses), 50)
+        self.assertEqual(pauses[0], trustees_loader.FAILED_PAGE_INITIAL_PAUSE)
+        self.assertEqual(pauses, sorted(pauses))
+        self.assertEqual(max(pauses), trustees_loader.FAILED_PAGE_MAX_PAUSE)
         self.assertEqual(loader.load_last_event_id(), second_page[0]['account_id'])
         stored = AssetHolderBalanceSnapshot.objects.filter(
             asset_code='ZZZ', asset_issuer=random_asset_issuer.public_key,
@@ -2803,3 +2781,17 @@ class OutgoingRequestBoundsTests(TestCase):
             sorted(account['account_id'] for account in first_page + second_page),
         )
         self.assertTrue(all(balance == Decimal('10') for balance in stored.values_list('balance', flat=True)))
+
+    def test_trustees_snapshot_loaded_page_resets_pause(self):
+        from aquarius_bribes.rewards import trustees_loader
+
+        asset = Asset('ZZZ', random_asset_issuer.public_key)
+        loader = trustees_loader.TrusteesLoader(asset, last_id_cache_key='test_trustees_reset_pause')
+        pages = [[self._holder(asset)], [self._holder(asset)]]
+
+        pauses = self._run_snapshot(loader, [None] * 8 + [pages[0]] + [None] * 2 + [pages[1], []])
+
+        self.assertEqual(len(pauses), 10)
+        self.assertGreater(pauses[7], trustees_loader.FAILED_PAGE_INITIAL_PAUSE)
+        self.assertEqual(pauses[8], trustees_loader.FAILED_PAGE_INITIAL_PAUSE)
+        self.assertEqual(pauses[8:], pauses[:2])

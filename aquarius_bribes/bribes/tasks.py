@@ -21,7 +21,7 @@ from aquarius_bribes.utils.soroban import get_token_symbol
 logger = logging.getLogger(__name__)
 
 # Connect and read timeouts, in seconds, for requests to the market keys tracker.
-MARKETKEYS_TRACKER_TIMEOUT = (5, 30)
+MARKETKEYS_TRACKER_TIMEOUT = (5, 120)
 
 
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 30, time_limit=60 * 35)
