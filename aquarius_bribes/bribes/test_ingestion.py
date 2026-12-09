@@ -1,4 +1,6 @@
+import calendar
 from copy import deepcopy
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, call, patch
 
 from django.db import IntegrityError
@@ -323,3 +325,28 @@ class BribesLoaderIngestionTests(TestCase):
             call(cursor='stale-request-cursor'),
             call(cursor='newer-durable-cursor'),
         ])
+
+    def test_unlock_time_outside_supported_date_range_marks_bribe_invalid_and_page_continues(self):
+        unlock_time = datetime.max.replace(microsecond=0, tzinfo=timezone.utc)
+        out_of_range = self._record('balance-out-of-range', '901')
+        out_of_range['claimants'][0]['predicate'] = {
+            'not': {
+                'abs_before': unlock_time.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'abs_before_epoch': str(calendar.timegm(unlock_time.timetuple())),
+            },
+        }
+        valid = self._record('balance-after-out-of-range', '902')
+        loader = self._loader()
+        loader._get_page = MagicMock(side_effect=[[out_of_range, valid], []])
+
+        loader.load_bribes()
+
+        invalid = Bribe.objects.get(claimable_balance_id='balance-out-of-range')
+        self.assertEqual(invalid.status, Bribe.STATUS_INVALID)
+        self.assertIsNone(invalid.unlock_time)
+        self.assertIsNone(invalid.start_at)
+        self.assertEqual(
+            Bribe.objects.get(claimable_balance_id='balance-after-out-of-range').status,
+            Bribe.STATUS_PENDING,
+        )
+        self.assertEqual(BribeIngestionCursor.objects.get(account=COLLECTOR).paging_token, '902')

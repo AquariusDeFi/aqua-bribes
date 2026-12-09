@@ -1,25 +1,35 @@
 import io
+import json
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from unittest import mock
 
 from django.conf import settings
+from django.core.cache import cache
 from django.core.management import CommandError, call_command
 from django.db import models
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from rest_framework.test import APIClient
+
 import requests
+from billiard.exceptions import SoftTimeLimitExceeded
 from constance import config
+from kombu.serialization import dumps, loads, prepare_accept_content
 from stellar_sdk import Asset, Claimant, ClaimPredicate, Keypair, Server, TransactionBuilder
 from stellar_sdk.exceptions import BaseHorizonError
 
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe, Bribe, MarketKey
 from aquarius_bribes.bribes.tasks import task_aggregate_bribes, load_market_key_details
+from aquarius_bribes.rewards.api import RunVotesSnapshotAPIView
+from aquarius_bribes.rewards.claim_loader import ClaimLoader
 from aquarius_bribes.rewards.eligibility import get_payable_votes
 from aquarius_bribes.rewards.models import AssetHolderBalanceSnapshot, ClaimableBalance, Payout, VoteSnapshot
 from aquarius_bribes.rewards.reward_payer import RewardPayer
 from aquarius_bribes.rewards.tasks import (
+    LOAD_VOTES_TASK_ACTIVE_KEY,
+    VOTES_SNAPSHOT_READ_DELAY,
     task_load_votes,
     task_make_claims_snapshot,
     task_make_trustees_snapshot,
@@ -27,6 +37,7 @@ from aquarius_bribes.rewards.tasks import (
 )
 from aquarius_bribes.rewards.utils import SecuredWallet
 from aquarius_bribes.rewards.votes_loader import VotesLoader
+from aquarius_bribes.taskapp import app as celery_app
 from aquarius_bribes.utils.assets import get_asset_string
 
 random_asset_issuer = Keypair.random()
@@ -214,7 +225,7 @@ class BribesTests(TestCase):
                 amount=Decimal(amount),
                 sponsor=owner,
                 paging_token='',
-                last_modified_time=timezone.now(),
+                last_modified_time=snapshot_time,
                 last_modified_ledger=1,
                 owner=owner,
             )
@@ -604,7 +615,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (3 + 1))  # 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 14)
@@ -798,7 +809,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (10 + 3 + 1 + 1))  # 10 votes + 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 15)
@@ -960,7 +971,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(ClaimableBalance.objects.filter(claimants__destination=market_key.market_key).count(), 1)
         self.assertEqual(ClaimableBalance.objects.filter(
@@ -1162,7 +1173,7 @@ class BribesTests(TestCase):
                 }, votes))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (10 + 3 + 1 + 1))  # 10 votes + 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 15)
@@ -1508,7 +1519,7 @@ class BribesTests(TestCase):
                     }, votes_2))
 
         with mock.patch.object(VotesLoader, '_get_page', new=vote_loading_mock):
-            task_load_votes()
+            task_load_votes(snapshot_time=timezone.now())
 
         self.assertEqual(claims_before, ClaimableBalance.objects.count() - (10 + 3 + 1 + 1) * 2)  # 10 votes + 3 delegations + 1 delegated vote
         self.assertEqual(VoteSnapshot.objects.count(), 36)  # 20 true votes + 2 votes from delegate owner + 2 delegations + 6 * 2 (6 delegators and 2 markets)
@@ -2004,6 +2015,7 @@ class RewardPayerResilienceTests(TestCase):
             self.assertEqual(payout.status, Payout.STATUS_FAILED)
             self.assertEqual(payout.message, "unknown_response_no_successful_field")
 
+    @override_settings(DELEGATABLE_ASSETS=[])
     def test_cache_flag_ttl_applied(self):
         from aquarius_bribes.rewards.tasks import (
             LOAD_TRUSTORS_TASK_ACTIVE_KEY,
@@ -2700,3 +2712,651 @@ class RewardPayerResilienceTests(TestCase):
         self.assertEqual(payout.status, Payout.STATUS_SUCCESS)
         self.assertEqual(payout.message, "reverified_after_timeout")
 
+    def _active_bribes_in_order(self, ordering):
+        # task_pay_rewards iterates an unordered queryset; each test runs with both orders.
+        filter_bribes = AggregatedByAssetBribe.objects.filter
+        return mock.patch(
+            'aquarius_bribes.rewards.tasks.AggregatedByAssetBribe.objects.filter',
+            side_effect=lambda *args, **kwargs: filter_bribes(*args, **kwargs).order_by(ordering),
+        )
+
+    def test_pay_rewards_skips_bribe_with_nothing_to_pay_and_pays_the_others(self):
+        snapshot_date = timezone.now().date()
+        empty_market = self._make_market()
+        paid_market = self._make_market()
+        self._make_bribe(empty_market, asset_code=Asset.native().code, total=Decimal('0'))
+        paid_bribe = self._make_bribe(paid_market, asset_code=Asset.native().code)
+        for market in (empty_market, paid_market):
+            self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
+
+        for ordering in ('pk', '-pk'):
+            with self.subTest(ordering=ordering):
+                with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+                    with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
+                        with self._active_bribes_in_order(ordering):
+                            task_pay_rewards()
+
+                self.assertEqual([c.args[0] for c in payer_class.call_args_list], [paid_bribe])
+
+    def test_pay_rewards_error_in_one_bribe_does_not_stop_the_others(self):
+        snapshot_date = timezone.now().date()
+        failing_market = self._make_market()
+        paid_market = self._make_market()
+        failing_bribe = self._make_bribe(failing_market, asset_code=Asset.native().code)
+        paid_bribe = self._make_bribe(paid_market, asset_code=Asset.native().code)
+        for market in (failing_market, paid_market):
+            self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
+
+        payers = {}
+
+        def payer_for(bribe, *args, **kwargs):
+            payer = payers[bribe.pk] = mock.Mock()
+            if bribe == failing_bribe:
+                payer.pay_reward.side_effect = RuntimeError('payment failed')
+            return payer
+
+        for ordering in ('pk', '-pk'):
+            with self.subTest(ordering=ordering):
+                with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+                    with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer', side_effect=payer_for) as payer_class:
+                        with mock.patch('aquarius_bribes.rewards.tasks.sentry_sdk', create=True) as sentry:
+                            with self._active_bribes_in_order(ordering):
+                                task_pay_rewards()
+
+                self.assertCountEqual([c.args[0] for c in payer_class.call_args_list], [failing_bribe, paid_bribe])
+                payers[paid_bribe.pk].pay_reward.assert_called_once()
+                sentry.capture_exception.assert_called_once()
+
+    def test_pay_rewards_stops_at_time_limit(self):
+        snapshot_date = timezone.now().date()
+        first_market = self._make_market()
+        second_market = self._make_market()
+        self._make_bribe(first_market, asset_code=Asset.native().code)
+        self._make_bribe(second_market, asset_code=Asset.native().code)
+        for market in (first_market, second_market):
+            self._make_vote(market, Keypair.random().public_key, snapshot_date, '1000')
+
+        for ordering in ('pk', '-pk'):
+            with self.subTest(ordering=ordering):
+                with mock.patch('aquarius_bribes.rewards.tasks.SecuredWallet'):
+                    with mock.patch('aquarius_bribes.rewards.tasks.RewardPayer') as payer_class:
+                        payer_class.return_value.pay_reward.side_effect = SoftTimeLimitExceeded()
+                        with self._active_bribes_in_order(ordering):
+                            with self.assertRaises(SoftTimeLimitExceeded):
+                                task_pay_rewards()
+
+                self.assertEqual(payer_class.call_count, 1)
+
+
+ICE_ISSUER = 'GAXSGZ2JM3LNWOO4WRGADISNMWO4HQLG4QBGUZRKH5ZHL3EQBGX73ICE'
+DELEGATE_MARKER = 'GA5BS7XXXAQUARIUSXXXICEXXXVOTEDELEGATIONXXXPOWEREDBYAQUA'
+UPVOTE_ICE = Asset('upvoteICE', ICE_ISSUER)
+DELEGATED_ICE = Asset('dICE', ICE_ISSUER)
+
+
+@override_settings(DELEGATABLE_ASSETS=[(UPVOTE_ICE, DELEGATED_ICE)], DELEGATE_MARKER=DELEGATE_MARKER)
+class DelegationSnapshotTests(TestCase):
+    def setUp(self):
+        self.snapshot_time = timezone.now().replace(minute=0, second=0, microsecond=0)
+        self.market_key = MarketKey.objects.create(market_key=Keypair.random().public_key).market_key
+        self.delegate = Keypair.random().public_key
+        self.balance_number = 0
+
+    def _horizon_time(self, value):
+        return value.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    def _record(self, asset, amount, sponsor, last_modified_time, claimants):
+        self.balance_number += 1
+        balance_id = '00000000{0:064x}'.format(self.balance_number)
+        return {
+            'id': balance_id,
+            'asset': '{0}:{1}'.format(asset.code, asset.issuer),
+            'amount': amount,
+            'sponsor': sponsor,
+            'last_modified_ledger': 60500000 + self.balance_number,
+            'last_modified_time': last_modified_time,
+            'claimants': claimants,
+            'flags': {'clawback_enabled': True},
+            'paging_token': '{0}-{1}'.format(60500000 + self.balance_number, balance_id),
+        }
+
+    def _owner_claimant(self, owner):
+        unlock_time = self.snapshot_time + timedelta(days=30)
+        return {
+            'destination': owner,
+            'predicate': {
+                'not': {
+                    'abs_before': self._horizon_time(unlock_time),
+                    'abs_before_epoch': str(int(unlock_time.timestamp())),
+                },
+            },
+        }
+
+    def _locked_claimant(self, destination):
+        return {'destination': destination, 'predicate': {'not': {'unconditional': True}}}
+
+    def _load(self, asset, record):
+        ClaimLoader(asset)._process_claim(record)
+
+    def _delegate_vote(self, amount):
+        self._load(DELEGATED_ICE, self._record(
+            DELEGATED_ICE, amount, self.delegate,
+            self._horizon_time(self.snapshot_time - timedelta(days=3)),
+            [self._owner_claimant(self.delegate), self._locked_claimant(self.market_key)],
+        ))
+
+    def _delegation(self, owner, amount, sponsor, last_modified_time, claimants=None):
+        if claimants is None:
+            claimants = [
+                self._owner_claimant(owner),
+                self._locked_claimant(self.delegate),
+                self._locked_claimant(DELEGATE_MARKER),
+            ]
+        self._load(UPVOTE_ICE, self._record(UPVOTE_ICE, amount, sponsor, last_modified_time, claimants))
+
+    def _old_delegations(self):
+        old_time = self._horizon_time(self.snapshot_time - timedelta(days=18))
+        delegator_1 = Keypair.random().public_key
+        delegator_2 = Keypair.random().public_key
+        self._delegation(delegator_1, '200.0000000', ICE_ISSUER, old_time)
+        self._delegation(delegator_2, '100.0000000', delegator_2, old_time)
+        return delegator_1, delegator_2
+
+    def _split(self):
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            return [{'voting_account': self.delegate, 'votes_value': '300.0000000'}]
+
+        with mock.patch.object(VotesLoader, '_get_page', new=vote_page):
+            VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        return {
+            vote.voting_account: vote.votes_value
+            for vote in VoteSnapshot.objects.filter(market_key=self.market_key, is_delegated=True)
+        }
+
+    def test_delegate_vote_is_split_across_delegations_written_before_snapshot_time(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_created_by_its_owner_after_snapshot_time_is_left_out(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        late_delegator = Keypair.random().public_key
+        self._delegation(
+            late_delegator, '150.0000000', late_delegator,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=90)),
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_rewritten_by_asset_issuer_after_snapshot_time_is_left_out(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=4)),
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_without_modification_time_is_kept(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        old_delegator = Keypair.random().public_key
+        self._delegation(old_delegator, '100.0000000', old_delegator, None)
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('150.0000000'),
+            delegator_2: Decimal('75.0000000'),
+            old_delegator: Decimal('75.0000000'),
+        })
+
+    def test_delegation_naming_a_second_locked_account_is_not_split_to(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        owner = Keypair.random().public_key
+        self._delegation(
+            owner, '300.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)),
+            claimants=[
+                self._owner_claimant(owner),
+                self._locked_claimant(self.delegate),
+                self._locked_claimant(Keypair.random().public_key),
+                self._locked_claimant(DELEGATE_MARKER),
+            ],
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_delegation_with_unlocked_marker_is_not_split_to(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        owner = Keypair.random().public_key
+        marker = self._owner_claimant(DELEGATE_MARKER)
+        self._delegation(
+            owner, '300.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)),
+            claimants=[self._owner_claimant(owner), self._locked_claimant(self.delegate), marker],
+        )
+
+        self.assertEqual(self._split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_claim_snapshot_skips_balance_without_owner(self):
+        old_time = self._horizon_time(self.snapshot_time - timedelta(days=2))
+        without_owner = self._record(
+            UPVOTE_ICE, '50.0000000', ICE_ISSUER, old_time,
+            [self._locked_claimant(self.delegate), self._locked_claimant(DELEGATE_MARKER)],
+        )
+        owner = Keypair.random().public_key
+        with_owner = self._record(
+            UPVOTE_ICE, '70.0000000', owner, old_time,
+            [self._owner_claimant(owner), self._locked_claimant(self.delegate), self._locked_claimant(DELEGATE_MARKER)],
+        )
+        loader = ClaimLoader(UPVOTE_ICE)
+        loader._get_page = mock.Mock(side_effect=[[without_owner, with_owner], []])
+
+        loader.make_claim_spanshot()
+
+        self.assertEqual(
+            list(ClaimableBalance.objects.values_list('claimable_balance_id', 'owner')),
+            [(with_owner['id'], owner)],
+        )
+
+    def _tracker_response(self, status_code, body):
+        response = requests.Response()
+        response.status_code = status_code
+        response._content = body.encode()
+        response.url = 'https://voting-tracker.aqua.network/api/market-keys/{0}/votes/'.format(self.market_key)
+        return response
+
+    def test_votes_loading_stops_on_tracker_error(self):
+        pages = [
+            self._tracker_response(200, json.dumps({
+                'count': 1, 'results': [{'voting_account': Keypair.random().public_key, 'votes_value': '5'}],
+            })),
+            self._tracker_response(502, '{"detail": "Bad gateway"}'),
+        ]
+
+        with mock.patch('aquarius_bribes.rewards.votes_loader.requests.get', side_effect=pages):
+            with self.assertRaises(requests.HTTPError):
+                VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        self.assertFalse(VoteSnapshot.objects.exists())
+
+    def test_votes_loading_ends_at_page_past_the_end(self):
+        voter = Keypair.random().public_key
+        pages = [
+            self._tracker_response(200, json.dumps({
+                'count': 1, 'results': [{'voting_account': voter, 'votes_value': '5'}],
+            })),
+            self._tracker_response(404, '{"detail": "Invalid page."}'),
+        ]
+
+        with mock.patch('aquarius_bribes.rewards.votes_loader.requests.get', side_effect=pages):
+            VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        self.assertEqual(list(VoteSnapshot.objects.values_list('voting_account', flat=True)), [voter])
+
+    def test_votes_loading_raises_on_not_found_first_page(self):
+        for body in ('<html><body>Not Found</body></html>', '{"detail": "Invalid page."}'):
+            with self.subTest(body=body):
+                with mock.patch(
+                    'aquarius_bribes.rewards.votes_loader.requests.get',
+                    side_effect=[self._tracker_response(404, body)],
+                ):
+                    with self.assertRaises(requests.HTTPError):
+                        VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+    def test_votes_loading_raises_on_not_found_page_without_invalid_page_detail(self):
+        for body in ('<html><body>Not Found</body></html>', '{"detail": "Not found."}', '[]'):
+            with self.subTest(body=body):
+                pages = [
+                    self._tracker_response(200, json.dumps({
+                        'count': 1, 'results': [{'voting_account': Keypair.random().public_key, 'votes_value': '5'}],
+                    })),
+                    self._tracker_response(404, body),
+                ]
+
+                with mock.patch('aquarius_bribes.rewards.votes_loader.requests.get', side_effect=pages):
+                    with self.assertRaises(requests.HTTPError):
+                        VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+                self.assertFalse(VoteSnapshot.objects.exists())
+
+    def _load_votes_logs(self):
+        with mock.patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'):
+            with mock.patch('aquarius_bribes.rewards.tasks.task_load_votes.apply_async') as apply_async:
+                with self.assertLogs('aquarius_bribes.rewards.tasks', level='INFO') as logs:
+                    task_load_votes(snapshot_time=self.snapshot_time)
+        apply_async.assert_not_called()
+        return logs.records
+
+    def _delegations_written_after_snapshot(self, count, amount, by_issuer):
+        written = self._horizon_time(self.snapshot_time + timedelta(seconds=4))
+        for _ in range(count):
+            owner = Keypair.random().public_key
+            self._delegation(owner, amount, ICE_ISSUER if by_issuer else owner, written)
+
+    def test_load_votes_logs_delegations_written_after_snapshot_time(self):
+        owner = Keypair.random().public_key
+        self._delegation(owner, '1000.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)))
+        self._delegations_written_after_snapshot(50, '0.2000000', by_issuer=True)
+        self._delegations_written_after_snapshot(1, '500.0000000', by_issuer=False)
+
+        records = self._load_votes_logs()
+
+        self.assertEqual([record.levelname for record in records], ['INFO', 'ERROR'])
+        message = records[0].getMessage()
+        self.assertIn('by asset issuer: 50 balances, 10.0000000 (0.66%)', message)
+        self.assertIn('by others: 1 balances, 500.0000000 (33.11%)', message)
+        self.assertIn('delegated total 1510.0000000', message)
+        self.assertIn('by the asset issuer after snapshot time {0}: 50 balances, 10.0000000'.format(
+            self.snapshot_time.isoformat(),
+        ), records[1].getMessage())
+
+    def test_load_votes_logs_only_info_without_issuer_written_delegations(self):
+        owner = Keypair.random().public_key
+        self._delegation(owner, '1000.0000000', owner, self._horizon_time(self.snapshot_time - timedelta(days=2)))
+        self._delegations_written_after_snapshot(1, '500.0000000', by_issuer=False)
+
+        records = self._load_votes_logs()
+
+        self.assertEqual([record.levelname for record in records], ['INFO'])
+        self.assertIn('by asset issuer: 0 balances, 0 (0.00%)', records[0].getMessage())
+
+    def test_delegated_part_is_not_paid_when_every_delegation_is_left_out(self):
+        self._delegate_vote('300.0000000')
+        written = self._horizon_time(self.snapshot_time + timedelta(seconds=4))
+        owner = Keypair.random().public_key
+        self._delegation(owner, '200.0000000', owner, written)
+        self._delegation(Keypair.random().public_key, '100.0000000', ICE_ISSUER, written)
+        other_voter = Keypair.random().public_key
+
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            return [
+                {'voting_account': self.delegate, 'votes_value': '400.0000000'},
+                {'voting_account': other_voter, 'votes_value': '100.0000000'},
+            ]
+
+        with mock.patch.object(VotesLoader, '_get_page', new=vote_page):
+            VotesLoader(self.market_key, self.snapshot_time).load_votes()
+
+        # The delegate's vote is stored whole as a has_delegation row, which is never paid; the part above
+        # its delegated votes is its own vote. No delegator row is created, so the delegated part is not paid
+        # and the bribe is shared among the other payable votes of the market.
+        self.assertCountEqual(
+            VoteSnapshot.objects.filter(market_key=self.market_key).values_list(
+                'voting_account', 'votes_value', 'has_delegation', 'is_delegated',
+            ),
+            [
+                (self.delegate, Decimal('400.0000000'), True, False),
+                (self.delegate, Decimal('100.0000000'), False, False),
+                (other_voter, Decimal('100.0000000'), False, False),
+            ],
+        )
+        bribe = AggregatedByAssetBribe.objects.create(
+            market_key_id=self.market_key,
+            asset_code=Asset.native().code,
+            asset_issuer='',
+            start_at=self.snapshot_time - timedelta(days=1),
+            stop_at=self.snapshot_time + timedelta(days=6),
+            total_reward_amount=Decimal('700'),
+        )
+        votes, total_votes = get_payable_votes(bribe, self.snapshot_time.date())
+        self.assertCountEqual(
+            votes.values_list('voting_account', 'votes_value'),
+            [(self.delegate, Decimal('100.0000000')), (other_voter, Decimal('100.0000000'))],
+        )
+        self.assertEqual(total_votes, Decimal('200.0000000'))
+
+    def _load_votes_with_failing_split_log(self, error):
+        AggregatedByAssetBribe.objects.create(
+            market_key_id=self.market_key,
+            asset_code=Asset.native().code,
+            asset_issuer='',
+            start_at=self.snapshot_time - timedelta(days=1),
+            stop_at=self.snapshot_time + timedelta(days=6),
+            total_reward_amount=Decimal('700'),
+        )
+        voter = Keypair.random().public_key
+
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            return [{'voting_account': voter, 'votes_value': '100.0000000'}]
+
+        with mock.patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'):
+            with mock.patch(
+                'aquarius_bribes.rewards.tasks.log_delegations_written_after_snapshot', side_effect=error,
+            ):
+                with mock.patch.object(VotesLoader, '_get_page', new=vote_page):
+                    task_load_votes(snapshot_time=self.snapshot_time)
+        return voter
+
+    def test_load_votes_continues_when_split_log_fails(self):
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='ERROR'):
+            voter = self._load_votes_with_failing_split_log(RuntimeError('aggregate failed'))
+
+        self.assertEqual(
+            list(VoteSnapshot.objects.filter(market_key=self.market_key).values_list('voting_account', 'votes_value')),
+            [(voter, Decimal('100.0000000'))],
+        )
+
+    def test_load_votes_stops_at_time_limit_in_split_log(self):
+        with self.assertRaises(SoftTimeLimitExceeded):
+            self._load_votes_with_failing_split_log(SoftTimeLimitExceeded())
+
+        self.assertFalse(VoteSnapshot.objects.exists())
+
+    def _scheduled_snapshot(self):
+        """Collect scheduled attempts with their arguments as the Celery serializer delivers them."""
+        self.addCleanup(cache.delete, LOAD_VOTES_TASK_ACTIVE_KEY)
+        AggregatedByAssetBribe.objects.create(
+            market_key_id=self.market_key,
+            asset_code=Asset.native().code,
+            asset_issuer='',
+            start_at=self.snapshot_time - timedelta(days=1),
+            stop_at=self.snapshot_time + timedelta(days=6),
+            total_reward_amount=Decimal('700'),
+        )
+        self.scheduled = []
+        self.read_times = []
+
+        def schedule(kwargs, eta):
+            content_type, encoding, body = dumps(kwargs, serializer=celery_app.conf.task_serializer)
+            delivered = loads(
+                body, content_type, encoding, accept=prepare_accept_content(celery_app.conf.accept_content),
+            )
+            self.scheduled.append((delivered, eta))
+
+        def vote_page(loader, page, page_limit=200):
+            if page > 1:
+                return []
+            self.read_times.append(loader.snapshot_time)
+            return [{'voting_account': self.delegate, 'votes_value': '300.0000000'}]
+
+        for patcher in (
+            mock.patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'),
+            mock.patch('aquarius_bribes.rewards.tasks.task_load_votes.apply_async', side_effect=schedule),
+            mock.patch.object(VotesLoader, '_get_page', new=vote_page),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        timezone_patcher = mock.patch('aquarius_bribes.rewards.tasks.timezone')
+        self.tasks_timezone = timezone_patcher.start()
+        self.addCleanup(timezone_patcher.stop)
+
+    def _run_next_attempt(self):
+        kwargs, eta = self.scheduled.pop(0)
+        self.assertIsNotNone(kwargs['snapshot_time'].tzinfo)
+        self.assertEqual(eta, kwargs['snapshot_time'] + VOTES_SNAPSHOT_READ_DELAY)
+        self.tasks_timezone.now.return_value = eta
+        task_load_votes(**kwargs)
+        return kwargs
+
+    def _delegated_split(self):
+        return dict(VoteSnapshot.objects.filter(market_key=self.market_key, is_delegated=True).values_list(
+            'voting_account', 'votes_value',
+        ))
+
+    def test_snapshot_is_retaken_when_asset_issuer_rewrote_delegations_after_snapshot_time(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        rewritten_delegator = Keypair.random().public_key
+        self._delegation(
+            rewritten_delegator, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=4)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='WARNING') as logs:
+            self._run_next_attempt()
+
+        self.assertEqual([record.levelname for record in logs.records], ['WARNING'])
+        self.assertIn('150.0000000; vote snapshot attempt 1 of 4', logs.records[0].getMessage())
+        self.assertFalse(VoteSnapshot.objects.exists())
+        self.assertTrue(cache.get(LOAD_VOTES_TASK_ACTIVE_KEY))
+        retake_time = self.snapshot_time + timedelta(minutes=5)
+        self.assertEqual(self.scheduled, [
+            ({'snapshot_time': retake_time, 'attempt': 2}, retake_time + VOTES_SNAPSHOT_READ_DELAY),
+        ])
+
+        self._run_next_attempt()
+
+        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.read_times, [retake_time])
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('133.3333333'),
+            delegator_2: Decimal('66.6666666'),
+            rewritten_delegator: Decimal('100.0000000'),
+        })
+        self.assertEqual(VoteSnapshot.objects.filter(market_key=self.market_key, has_delegation=True).count(), 1)
+        self.assertFalse(cache.get(LOAD_VOTES_TASK_ACTIVE_KEY))
+
+    def test_snapshot_loads_votes_on_last_attempt_while_asset_issuer_rewrites_delegations(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(hours=1)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='WARNING') as logs:
+            attempts = []
+            while self.scheduled:
+                attempts.append(self._run_next_attempt())
+
+        self.assertEqual(attempts, [
+            {'snapshot_time': self.snapshot_time + timedelta(minutes=5 * number), 'attempt': number + 1}
+            for number in range(4)
+        ])
+        self.assertEqual([record.levelname for record in logs.records], ['WARNING', 'WARNING', 'WARNING', 'ERROR'])
+        last_time = self.snapshot_time + timedelta(minutes=15)
+        self.assertEqual(self.read_times, [last_time])
+        self.assertIn(last_time.isoformat(), logs.records[3].getMessage())
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+        self.assertFalse(cache.get(LOAD_VOTES_TASK_ACTIVE_KEY))
+
+    def test_snapshot_is_not_retaken_for_delegation_written_by_its_owner_after_snapshot_time(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        late_delegator = Keypair.random().public_key
+        self._delegation(
+            late_delegator, '150.0000000', late_delegator,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=90)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='INFO') as logs:
+            self._run_next_attempt()
+
+        self.assertEqual([record.levelname for record in logs.records], ['INFO'])
+        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.read_times, [self.snapshot_time])
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    def test_snapshot_is_not_retaken_when_counting_fails(self):
+        self._delegate_vote('300.0000000')
+        delegator_1, delegator_2 = self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(seconds=4)),
+        )
+        self._scheduled_snapshot()
+        self.scheduled.append(
+            ({'snapshot_time': self.snapshot_time, 'attempt': 1}, self.snapshot_time + VOTES_SNAPSHOT_READ_DELAY),
+        )
+
+        with mock.patch(
+            'aquarius_bribes.rewards.tasks.log_delegations_written_after_snapshot',
+            side_effect=RuntimeError('aggregate failed'),
+        ):
+            with self.assertLogs('aquarius_bribes.rewards.tasks', level='ERROR'):
+                self._run_next_attempt()
+
+        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.read_times, [self.snapshot_time])
+        self.assertEqual(self._delegated_split(), {
+            delegator_1: Decimal('200.0000000'),
+            delegator_2: Decimal('100.0000000'),
+        })
+
+    @mock.patch.object(RunVotesSnapshotAPIView, 'authorization_token', 'snapshot-test-token')
+    def test_trigger_is_refused_between_attempts(self):
+        self._delegate_vote('300.0000000')
+        self._old_delegations()
+        self._delegation(
+            Keypair.random().public_key, '150.0000000', ICE_ISSUER,
+            self._horizon_time(self.snapshot_time + timedelta(hours=1)),
+        )
+        self._scheduled_snapshot()
+        client = APIClient()
+
+        def trigger(now):
+            self.tasks_timezone.now.return_value = now
+            return client.post('/api/take-votes-snapshot/', HTTP_AUTHORIZATION='Bearer snapshot-test-token')
+
+        self.assertEqual(trigger(self.snapshot_time + timedelta(minutes=3, seconds=20)).status_code, 200)
+        self.assertEqual(trigger(self.snapshot_time + timedelta(minutes=4)).status_code, 403)
+        with self.assertLogs('aquarius_bribes.rewards.tasks', level='WARNING'):
+            first = self._run_next_attempt()
+        self.assertEqual(first, {'snapshot_time': self.snapshot_time + timedelta(minutes=10), 'attempt': 1})
+
+        self.assertEqual(trigger(self.snapshot_time + timedelta(minutes=13)).status_code, 403)
+        self.assertEqual(len(self.scheduled), 1)
+        self.assertFalse(VoteSnapshot.objects.exists())

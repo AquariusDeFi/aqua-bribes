@@ -9,7 +9,9 @@ from django.utils import timezone
 import requests
 from constance import config
 from stellar_sdk import Account, Asset, Claimant, ClaimPredicate, Keypair, Server, TextMemo, TransactionBuilder
+from stellar_sdk.operation import ChangeTrust, ClaimClaimableBalance, Payment
 
+from aquarius_bribes.bribes.bribe_processor import BribeProcessor
 from aquarius_bribes.bribes.loader import BribesLoader
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe, Bribe, MarketKey
 from aquarius_bribes.bribes.tasks import task_aggregate_bribes, task_claim_bribes, task_return_bribes
@@ -580,3 +582,58 @@ class PayoutMemoTests(SimpleTestCase):
 
         memo = self.assert_memo_valid(market_key)
         self.assertTrue(memo.startswith('Bribe: {}...'.format(market_key.market_key[:4])))
+
+
+class BribeRefundTrustlineTests(SimpleTestCase):
+    WALLET = Keypair.random().public_key
+    SPONSOR = Keypair.random().public_key
+    ASSET = Asset('XXX', Keypair.random().public_key)
+    BALANCE_ID = '00000000' + '1f' * 32
+
+    def setUp(self):
+        horizon_patcher = patch('aquarius_bribes.bribes.bribe_processor.get_horizon')
+        horizon_patcher.start()
+        self.addCleanup(horizon_patcher.stop)
+
+    def _refund_operations(self, asset, wallet_balances):
+        processor = BribeProcessor(self.WALLET, 'unused signer', Asset('AQUA', Keypair.random().public_key))
+        processor.get_account_info = MagicMock(return_value={'balances': wallet_balances})
+        bribe = Bribe(
+            asset_code=asset.code,
+            asset_issuer=asset.issuer or '',
+            sponsor=self.SPONSOR,
+            amount=Decimal('100.0000000'),
+            claimable_balance_id=self.BALANCE_ID,
+        )
+        builder = TransactionBuilder(
+            source_account=Account(self.WALLET, 1),
+            network_passphrase=settings.STELLAR_PASSPHRASE,
+            base_fee=100,
+        )
+        return processor.claim_and_return(bribe, using_builder=builder).operations
+
+    def test_refund_removes_trustline_it_opened(self):
+        operations = self._refund_operations(self.ASSET, [{'asset_type': 'native', 'balance': '10.0000000'}])
+
+        self.assertEqual(
+            [type(operation) for operation in operations],
+            [ChangeTrust, ClaimClaimableBalance, Payment, ChangeTrust],
+        )
+        self.assertEqual(operations[0].asset, self.ASSET)
+        self.assertEqual(operations[3].asset, self.ASSET)
+        self.assertEqual(Decimal(operations[3].limit), Decimal(0))
+
+    def test_refund_keeps_existing_trustline(self):
+        operations = self._refund_operations(self.ASSET, [{
+            'asset_type': 'credit_alphanum4',
+            'asset_code': self.ASSET.code,
+            'asset_issuer': self.ASSET.issuer,
+            'balance': '0.0000000',
+        }])
+
+        self.assertEqual([type(operation) for operation in operations], [ClaimClaimableBalance, Payment])
+
+    def test_refund_of_native_bribe_has_no_trustline_operations(self):
+        operations = self._refund_operations(Asset.native(), [{'asset_type': 'native', 'balance': '10.0000000'}])
+
+        self.assertEqual([type(operation) for operation in operations], [ClaimClaimableBalance, Payment])

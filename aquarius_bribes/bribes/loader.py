@@ -162,7 +162,14 @@ class BribesLoader(object):
             is_amm_protocol=self._get_is_amm_protocol(sponsor),
         )
 
-        bribe.update_active_period()
+        try:
+            bribe.update_active_period()
+        except OverflowError:
+            # An unlock time outside the supported date range cannot be claimed; the bribe is kept
+            # as invalid.
+            bribe.unlock_time = bribe.start_at = bribe.stop_at = None
+            bribe.status = Bribe.STATUS_INVALID
+            bribe.message = '\n'.join(messages + ['Invalid predicate: unlock time out of range'])
         return bribe
 
     def process_bribe(self, bribe):
