@@ -1,3 +1,5 @@
+import hmac
+
 from django.conf import settings as django_settings
 from django.core.cache import cache
 from django.utils import timezone
@@ -16,7 +18,9 @@ class RunVotesSnapshotAPIView(APIView):
     permission_classes = (AllowAny, )
 
     def post(self, request, *args, **kwargs):
-        if request.headers.get('Authorization', None) != "Bearer {}".format(self.authorization_token):
+        received = request.headers.get('Authorization', '').encode('utf-8')
+        expected = 'Bearer {0}'.format(self.authorization_token).encode('utf-8')
+        if not hmac.compare_digest(received, expected):
             return Response(data={'message': 'Not authorized'}, status=HTTP_401_UNAUTHORIZED)
 
         in_progess = cache.get(LOAD_VOTES_TASK_ACTIVE_KEY, False)

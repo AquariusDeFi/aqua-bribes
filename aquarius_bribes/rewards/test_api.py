@@ -1,3 +1,4 @@
+import hmac
 from unittest import mock
 
 from django.contrib.sites.models import Site
@@ -35,12 +36,38 @@ class RunVotesSnapshotAPITests(SimpleTestCase):
         self.snapshots.assert_not_called()
 
     def test_post_requires_authorization(self):
-        for authorization in ('', 'Bearer wrong-token'):
+        for authorization in ('', 'Bearer wrong-token', 'snapshot-test-token', 'Bearer snapshot-test-tökén'):
             with self.subTest(authorization=authorization):
                 response = self.client.post(self.url, HTTP_AUTHORIZATION=authorization)
 
                 self.assertEqual(response.status_code, 401)
                 self.load_votes.assert_not_called()
+
+    def test_post_without_authorization_header_is_rejected(self):
+        response = self.client.post(self.url)
+
+        self.assertEqual(response.status_code, 401)
+        self.load_votes.assert_not_called()
+
+    def test_post_compares_token_with_compare_digest(self):
+        compare_digest = self._patch(
+            'aquarius_bribes.rewards.api.hmac.compare_digest', wraps=hmac.compare_digest,
+        )
+
+        response = self.client.post(self.url, HTTP_AUTHORIZATION='Bearer wrong-token')
+
+        self.assertEqual(response.status_code, 401)
+        compare_digest.assert_called_once_with(b'Bearer wrong-token', b'Bearer snapshot-test-token')
+
+    def test_post_compares_missing_header_as_empty(self):
+        compare_digest = self._patch(
+            'aquarius_bribes.rewards.api.hmac.compare_digest', wraps=hmac.compare_digest,
+        )
+
+        response = self.client.post(self.url)
+
+        self.assertEqual(response.status_code, 401)
+        compare_digest.assert_called_once_with(b'', b'Bearer snapshot-test-token')
 
     def test_post_starts_snapshot(self):
         response = self.client.post(self.url, HTTP_AUTHORIZATION='Bearer snapshot-test-token')
