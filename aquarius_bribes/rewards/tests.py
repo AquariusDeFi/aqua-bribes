@@ -2700,3 +2700,98 @@ class RewardPayerResilienceTests(TestCase):
         self.assertEqual(payout.status, Payout.STATUS_SUCCESS)
         self.assertEqual(payout.message, "reverified_after_timeout")
 
+
+class OutgoingRequestBoundsTests(TestCase):
+    def _holder(self, asset):
+        return {
+            'account_id': Keypair.random().public_key,
+            'balances': [{'asset_code': asset.code, 'asset_issuer': asset.issuer, 'balance': '10.0000000'}],
+        }
+
+    def test_votes_loader_page_request_has_timeout(self):
+        from aquarius_bribes.rewards import votes_loader
+
+        loader = VotesLoader(Keypair.random().public_key, timezone.now())
+        response = mock.MagicMock()
+        response.json.return_value = {'results': []}
+
+        with mock.patch.object(votes_loader.requests, 'get', return_value=response) as get:
+            self.assertEqual(loader._get_page(1), [])
+
+        get.assert_called_once()
+        self.assertIsNotNone(get.call_args.kwargs.get('timeout'))
+        self.assertEqual(get.call_args.kwargs['timeout'], votes_loader.VOTING_TRACKER_TIMEOUT)
+
+    def test_load_market_key_details_request_has_timeout(self):
+        from aquarius_bribes.bribes import tasks as bribes_tasks
+
+        market = MarketKey.objects.create(market_key=Keypair.random().public_key)
+        Bribe.objects.create(
+            status=Bribe.STATUS_ACTIVE,
+            message='',
+            market_key=market,
+            sponsor=Keypair.random().public_key,
+            amount=Decimal('1'),
+            asset_code='ZZZ',
+            asset_issuer=random_asset_issuer.public_key,
+            claimable_balance_id='0' * 72,
+        )
+        response = mock.MagicMock()
+        response.json.return_value = {'results': [{'asset1': '', 'asset2': ''}]}
+
+        with mock.patch.object(bribes_tasks.requests, 'get', return_value=response) as get:
+            load_market_key_details()
+
+        get.assert_called_once()
+        self.assertIsNotNone(get.call_args.kwargs.get('timeout'))
+        self.assertEqual(get.call_args.kwargs['timeout'], bribes_tasks.MARKETKEYS_TRACKER_TIMEOUT)
+
+    def _run_snapshot(self, loader, pages):
+        import time as time_module
+
+        class OverReadError(Exception):
+            pass
+
+        # The trailing exception stops a loop that reads past the empty page.
+        with mock.patch.object(loader, '_get_page', side_effect=pages + [OverReadError()]):
+            with mock.patch.object(time_module, 'sleep') as sleep:
+                loader.make_balances_spanshot()
+        return [call.args[0] for call in sleep.call_args_list]
+
+    def test_trustees_snapshot_pauses_between_failed_pages(self):
+        from aquarius_bribes.rewards import trustees_loader
+
+        asset = Asset('ZZZ', random_asset_issuer.public_key)
+        loader = trustees_loader.TrusteesLoader(asset, last_id_cache_key='test_trustees_failed_pages')
+        first_page = [self._holder(asset), self._holder(asset)]
+        second_page = [self._holder(asset)]
+
+        pauses = self._run_snapshot(loader, [None] * 50 + [first_page, second_page, []])
+
+        self.assertEqual(len(pauses), 50)
+        self.assertEqual(pauses[0], trustees_loader.FAILED_PAGE_INITIAL_PAUSE)
+        self.assertEqual(pauses, sorted(pauses))
+        self.assertEqual(max(pauses), trustees_loader.FAILED_PAGE_MAX_PAUSE)
+        self.assertEqual(loader.load_last_event_id(), second_page[0]['account_id'])
+        stored = AssetHolderBalanceSnapshot.objects.filter(
+            asset_code='ZZZ', asset_issuer=random_asset_issuer.public_key,
+        )
+        self.assertEqual(
+            sorted(stored.values_list('account', flat=True)),
+            sorted(account['account_id'] for account in first_page + second_page),
+        )
+        self.assertTrue(all(balance == Decimal('10') for balance in stored.values_list('balance', flat=True)))
+
+    def test_trustees_snapshot_loaded_page_resets_pause(self):
+        from aquarius_bribes.rewards import trustees_loader
+
+        asset = Asset('ZZZ', random_asset_issuer.public_key)
+        loader = trustees_loader.TrusteesLoader(asset, last_id_cache_key='test_trustees_reset_pause')
+        pages = [[self._holder(asset)], [self._holder(asset)]]
+
+        pauses = self._run_snapshot(loader, [None] * 8 + [pages[0]] + [None] * 2 + [pages[1], []])
+
+        self.assertEqual(len(pauses), 10)
+        self.assertGreater(pauses[7], trustees_loader.FAILED_PAGE_INITIAL_PAUSE)
+        self.assertEqual(pauses[8], trustees_loader.FAILED_PAGE_INITIAL_PAUSE)
+        self.assertEqual(pauses[8:], pauses[:2])

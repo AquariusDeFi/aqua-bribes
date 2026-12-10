@@ -11,6 +11,9 @@ from aquarius_bribes.rewards.models import ClaimableBalance, VoteSnapshot
 from aquarius_bribes.rewards.utils import _get_not_unconditinal_predicate
 from aquarius_bribes.utils.assets import get_asset_string, parse_asset_string
 
+# Connect and read timeouts, in seconds, for requests to the voting tracker.
+VOTING_TRACKER_TIMEOUT = (5, 120)
+
 
 class VotesLoader(object):
     def __init__(self, market_key, snapshot_time, base_url='https://voting-tracker.aqua.network'):
@@ -22,7 +25,8 @@ class VotesLoader(object):
         response = requests.get(
             '{}/api/market-keys/{}/votes/?limit={}&timestamp={}&page={}'.format(
                 self.base_url, self.market_key, page_limit, self.snapshot_time.strftime("%s"), page,
-            )
+            ),
+            timeout=VOTING_TRACKER_TIMEOUT,
         )
         return response.json().get('results', [])
 
