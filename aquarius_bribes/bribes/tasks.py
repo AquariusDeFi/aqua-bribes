@@ -4,7 +4,7 @@ import requests
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from stellar_sdk import Asset
@@ -230,7 +230,18 @@ def task_aggregate_bribes(start_at=None, stop_at=None):
             )
         )
 
-    AggregatedByAssetBribe.objects.bulk_create(aggregated_bribes)
+    # Payouts reference these rows, so a repeated run for the same week updates
+    # the existing row of each key in place and creates only the missing ones.
+    with transaction.atomic():
+        for bribe in aggregated_bribes:
+            AggregatedByAssetBribe.objects.update_or_create(
+                market_key_id=bribe.market_key_id,
+                asset_code=bribe.asset_code,
+                asset_issuer=bribe.asset_issuer,
+                start_at=bribe.start_at,
+                stop_at=bribe.stop_at,
+                defaults={'total_reward_amount': bribe.total_reward_amount},
+            )
 
 
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 30, time_limit=60 * 35)
