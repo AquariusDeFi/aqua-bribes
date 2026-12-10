@@ -1,10 +1,13 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 from django.conf import settings
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
+
+from rest_framework.test import APIClient
 
 import requests
 from constance import config
@@ -595,6 +598,51 @@ class AggregateBribesTests(TestCase):
             'asset_code', 'total_reward_amount',
         )
         self.assertEqual(sorted(market_2_totals), [('AQUA', Decimal('3')), ('XXX', Decimal('30'))])
+
+
+class MarketKeyBribeListAPITests(TestCase):
+    url = '/api/bribes/'
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_timestamp_returns_bribes_of_its_week(self):
+        week_start = datetime(2026, 12, 7, tzinfo=dt_timezone.utc)
+        market_key = MarketKey.objects.create(market_key=Keypair.random().public_key)
+        AggregatedByAssetBribe.objects.create(
+            market_key=market_key,
+            asset_code='ZZZ',
+            asset_issuer=random_asset_issuer.public_key,
+            start_at=week_start,
+            stop_at=week_start + Bribe.DEFAULT_DURATION,
+            total_reward_amount=Decimal('70'),
+            aqua_total_reward_amount_equivalent=Decimal('70'),
+        )
+        # Wednesday 2026-12-09 12:00 UTC falls into the week starting on Monday 2026-12-07.
+        timestamp = int(datetime(2026, 12, 9, 12, tzinfo=dt_timezone.utc).timestamp())
+
+        response = self.client.get(self.url, {'timestamp': timestamp})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item['market_key'] for item in response.json()['results']], [market_key.market_key],
+        )
+
+    def test_timestamp_whose_week_ends_after_year_9999_is_rejected(self):
+        # 9999-12-31 23:59:59 UTC converts to a datetime, but its week does not fit in one.
+        response = self.client.get(self.url, {'timestamp': 253402300799})
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_timestamp_beyond_platform_time_range_is_rejected(self):
+        response = self.client.get(self.url, {'timestamp': 100000000000000000})
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_market_key_with_nul_character_is_rejected(self):
+        response = self.client.get(self.url, {'market_key': '\x00'})
+
+        self.assertEqual(response.status_code, 400)
 
 
 class PayoutMemoTests(SimpleTestCase):

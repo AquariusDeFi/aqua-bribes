@@ -1,3 +1,4 @@
+from rest_framework.exceptions import ParseError
 from rest_framework.filters import BaseFilterBackend
 
 
@@ -19,4 +20,7 @@ class MultiGetFilterBackend(BaseFilterBackend):
             return queryset
 
         filter_value = query_params.getlist(filter_field)[:self.max_page_size]
+        # PostgreSQL text cannot hold NUL, so the query would fail on such a value.
+        if any('\x00' in value for value in filter_value):
+            raise ParseError()
         return queryset.filter(**{filter_field + '__in': filter_value})

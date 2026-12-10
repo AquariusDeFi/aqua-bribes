@@ -1,3 +1,4 @@
+import time
 from typing import Dict, List
 
 from django.core.cache import cache
@@ -7,6 +8,11 @@ from stellar_sdk.exceptions import BadResponseError, ConnectionError
 
 from aquarius_bribes.bribes.utils import get_horizon
 from aquarius_bribes.rewards.models import AssetHolderBalanceSnapshot
+
+# Seconds to wait before retrying a page that failed to load. The pause doubles
+# after each failed page up to the maximum; a page that loads resets it.
+FAILED_PAGE_INITIAL_PAUSE = 1
+FAILED_PAGE_MAX_PAUSE = 30
 
 
 class TrusteesLoader(object):
@@ -49,12 +55,17 @@ class TrusteesLoader(object):
     def make_balances_spanshot(self):
         accounts_page = self._get_page()
         processed_accounts = []
+        pause = FAILED_PAGE_INITIAL_PAUSE
         while accounts_page or accounts_page is None:
             if accounts_page is not None:
+                pause = FAILED_PAGE_INITIAL_PAUSE
                 for account in accounts_page:
                     processed_accounts.append(self._process_account(account))
 
                 self.save_last_event_id(processed_accounts[-1].account)
+            else:
+                time.sleep(pause)
+                pause = min(pause * 2, FAILED_PAGE_MAX_PAUSE)
 
             accounts_page = self._get_page()
 
