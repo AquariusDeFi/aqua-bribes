@@ -41,11 +41,12 @@ class VotesLoader(object):
         self.base_url = base_url or settings.VOTING_TRACKER_URL
 
     def _get_page(self, page, page_limit: int = 200):
+        timeout = (5, 20) if self.source_snapshot is not None else VOTING_TRACKER_TIMEOUT
         response = requests.get(
             f'{self.base_url}/api/market-keys/{self.market_key}/votes/'
             f'?limit={page_limit}&timestamp={int(self.snapshot_time.timestamp())}&page={page}'
             + ('&include_assets=1' if self.source_snapshot is not None else ''),
-            timeout=(5, 20) if self.source_snapshot is not None else VOTING_TRACKER_TIMEOUT,
+            timeout=timeout,
         )
         if self.source_snapshot is not None:
             response.raise_for_status()
