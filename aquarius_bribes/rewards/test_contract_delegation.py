@@ -24,7 +24,7 @@ PASSPHRASE = 'Test SDF Network ; September 2015'
 OWN, INCOMING = Asset('upvoteICE', ISSUER), Asset('dICE', ISSUER)
 
 
-def envelope(donors=None):
+def envelope(donors=None, extra_delegate=None):
     payload = {
         'capability': 'aquarius.ice.vote_source_snapshot.v1', 'day': AT.date().isoformat(),
         'effective_timestamp': int(AT.timestamp()),
@@ -35,6 +35,8 @@ def envelope(donors=None):
         'weight_denominator': 156 * 604800,
         'delegates': {B: donors if donors is not None else [{'donor': A, 'weight': '1'}]},
     }
+    if extra_delegate is not None:
+        payload['delegates'][extra_delegate] = [{'donor': C, 'weight': '1'}]
     identity = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return {'id': identity, 'payload': payload}
 
@@ -49,8 +51,8 @@ class ContractAttributionTests(TestCase):
     def setUp(self):
         self.market = MarketKey.objects.create(market_key=Keypair.from_raw_ed25519_seed(b'\x45' * 32).public_key)
 
-    def snapshot(self, donors=None):
-        value = envelope(donors)
+    def snapshot(self, donors=None, extra_delegate=None):
+        value = envelope(donors, extra_delegate)
         return ContractDelegationSnapshot.objects.create(day=AT.date(), source_id=value['id'], payload=value['payload'])
 
     def load(self, snapshot, amount='100', incoming='100'):
@@ -69,6 +71,21 @@ class ContractAttributionTests(TestCase):
         self.load(self.snapshot())
         rows = VoteSnapshot.objects.filter(has_delegation=False)
         self.assertEqual(list(rows.values_list('voting_account', 'votes_value')), [(A, Decimal('100'))])
+
+    def test_contract_delegate_does_not_block_unrelated_classic_vote(self):
+        self.load(self.snapshot(extra_delegate=PROXY))
+        rows = VoteSnapshot.objects.filter(has_delegation=False)
+        self.assertEqual(list(rows.values_list('voting_account', 'votes_value')), [(A, Decimal('100'))])
+
+    def test_invalid_contract_delegate_is_rejected(self):
+        value = envelope(extra_delegate=PROXY[:-1])
+        with self.assertRaisesRegex(ValueError, 'Invalid delegate'):
+            validate_source(value['id'], value['payload'])
+
+    def test_contract_address_cannot_be_a_donor(self):
+        value = envelope([{'donor': PROXY, 'weight': '1'}])
+        with self.assertRaisesRegex(ValueError, 'Invalid or duplicate donor'):
+            validate_source(value['id'], value['payload'])
 
     def test_stale_legacy_marker_cannot_supply_a_different_owner(self):
         self.load(self.snapshot())

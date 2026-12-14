@@ -43,7 +43,9 @@ def validate_source(identity, payload):
     if not isinstance(payload.get('delegates'), dict):
         raise ValueError('Complete donor population is required')
     for delegate, donors in payload['delegates'].items():
-        if not StrKey.is_valid_ed25519_public_key(delegate) or not isinstance(donors, list):
+        # The snapshot covers all Soroban delegates, including contracts that never cast a Classic vote.
+        valid_delegate = StrKey.is_valid_ed25519_public_key(delegate) or StrKey.is_valid_contract(delegate)
+        if not valid_delegate or not isinstance(donors, list):
             raise ValueError('Invalid delegate or donor population')
         seen = set()
         for donor in donors:
