@@ -1,5 +1,7 @@
 import environ
 
+from config.settings.cors import CORS_ALLOWED_ORIGIN_REGEXES  # noqa: F401
+
 # Build paths inside the project like this: root(...)
 env = environ.Env()
 
@@ -220,13 +222,6 @@ CONSTANCE_CONFIG = {
     'CONVERTATION_AMOUNT': (Decimal('100000'), 'Amount in aqua needed for bribe accept', Decimal),
 }
 CONSTANCE_BACKEND = 'constance.backends.database.DatabaseBackend'
-
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https://aqua\.network$",
-    r"^https://[a-zA-Z0-9.-]+\.aqua\.network$",
-    r"^https://[a-zA-Z0-9.-]+\.netlify\.app$",
-    r"^http://localhost:[0-9.-]+$",
-]
 
 HORIZON_REQUEST_USER_AGENT = 'Aqua-Bribes-Backend'
 DEFAULT_GET_TIMEOUT = 60
