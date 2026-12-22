@@ -1,9 +1,21 @@
 # Testing aqua-bribes
 
-Tests and lint live in `scripts/`; both are designed to run inside the project's
-Docker image so the Postgres + Pipfile environment matches CI.
+## Offline GitHub Actions checks
 
-## Full suite (lint + imports + tests) — CI parity
+Run the same Django checks and tests as the `test` job locally.
+
+```sh
+docker compose -f compose.ci.yml run --build --rm test
+docker compose -f compose.ci.yml down -v
+```
+
+The test containers use a PostgreSQL Unix socket and have no external network.
+The image build needs network access to install locked dependencies.
+CI excludes the `stellar_testnet` tag. The other tests below use the original
+Docker setup, which can fund accounts and submit transactions on Stellar Testnet.
+Run the networked suite only when authorized.
+
+## Full suite with lint, imports and Stellar Testnet
 
 ```sh
 docker compose -f docker/docker-compose.test.yml -p aquabribes_test \
