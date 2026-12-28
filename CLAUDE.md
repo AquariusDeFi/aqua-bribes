@@ -27,13 +27,12 @@ docker compose -f docker/docker-compose.test.yml -p aquabribes_test down -v
 
 `run_django_tests.sh` wraps `manage.py check` + `makemigrations --dry-run --check`
 + `manage.py test --noinput --keepdb "$@"` — lint and isort are NOT run.
-CI still runs the full `scripts/runtests.sh` (lint + imports + tests), so do
-not rely on this for style checks.
+GitHub Actions runs the offline suite in `compose.ci.yml`. Run lint and import checks separately.
 
 `--keepdb` persists the test database across runs, so the second invocation
 skips schema setup.
 
-See `TESTING.md` at repo root for the full runbook (CI-parity flow,
+See `TESTING.md` at repo root for the full runbook (offline CI and Testnet flows,
 troubleshooting notes).
 
 ## Do not

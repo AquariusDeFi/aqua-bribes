@@ -6,7 +6,7 @@ from unittest import mock
 from django.conf import settings
 from django.core.management import CommandError, call_command
 from django.db import models
-from django.test import TestCase, override_settings
+from django.test import TestCase, override_settings, tag
 from django.utils import timezone
 
 import requests
@@ -41,6 +41,7 @@ DELEGATABLE_ASSETS = [
     BRIBE_WALLET_ADDRESS=bribe_wallet.public_key, BRIBE_WALLET_SIGNER=bribe_wallet.secret,
     DELEGATABLE_ASSETS=DELEGATABLE_ASSETS,
 )
+@tag('stellar_testnet')
 class BribesTests(TestCase):
     def _create_account(self, account):
         # Fund new wallet

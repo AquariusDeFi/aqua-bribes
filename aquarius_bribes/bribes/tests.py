@@ -4,7 +4,7 @@ from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 from django.conf import settings
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings, tag
 from django.utils import timezone
 
 from rest_framework.test import APIClient
@@ -25,6 +25,7 @@ bribe_wallet = Keypair.random()
     REWARD_ASSET_CODE='ZZZ', REWARD_ASSET_ISSUER=random_asset_issuer.public_key,
     BRIBE_WALLET_ADDRESS=bribe_wallet.public_key, BRIBE_WALLET_SIGNER=bribe_wallet.secret,
 )
+@tag('stellar_testnet')
 class BribesTests(TestCase):
     def _create_account(self, account):
         # Fund new wallet
