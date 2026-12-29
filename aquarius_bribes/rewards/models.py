@@ -200,6 +200,12 @@ class AssetHolderBalanceSnapshot(models.Model):
         )
 
 
+class DailyVoteSource(models.Model):
+    day = models.DateField(primary_key=True)
+    contract = models.BooleanField()
+    classic_loaded = models.BooleanField(default=False)
+
+
 class ContractDelegationSnapshot(models.Model):
     """Retained source input and completion checkpoint for one daily attribution run."""
     day = models.DateField(primary_key=True)

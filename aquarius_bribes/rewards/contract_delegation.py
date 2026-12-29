@@ -45,7 +45,7 @@ def validate_source(identity, payload):
     for delegate, donors in payload['delegates'].items():
         # The snapshot covers all Soroban delegates, including contracts that never cast a Classic vote.
         valid_delegate = StrKey.is_valid_ed25519_public_key(delegate) or StrKey.is_valid_contract(delegate)
-        if not valid_delegate or not isinstance(donors, list):
+        if not valid_delegate or not isinstance(donors, list) or not donors:
             raise ValueError('Invalid delegate or donor population')
         seen = set()
         for donor in donors:
@@ -57,8 +57,8 @@ def validate_source(identity, payload):
     return datetime.fromtimestamp(at, datetime_timezone.utc)
 
 
-def source_snapshot(snapshot_time=None):
-    day = (snapshot_time or timezone.now()).astimezone(datetime_timezone.utc).date()
+def source_snapshot(snapshot_time=None, *, day=None):
+    day = day or (snapshot_time or timezone.now()).astimezone(datetime_timezone.utc).date()
     existing = ContractDelegationSnapshot.objects.filter(day=day).first()
     if existing is None:
         base_url = settings.CONTRACT_DELEGATION_SNAPSHOT_URL

@@ -5,10 +5,9 @@ from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 
 from django.conf import settings
-from django.db import IntegrityError, models
+from django.db import models
 
 import requests
-import sentry_sdk
 from stellar_sdk import StrKey
 
 from aquarius_bribes.rewards.contract_delegation import validate_source
@@ -53,6 +52,8 @@ class VotesLoader(object):
             body = response.json()
             network_id = hashlib.sha256(settings.STELLAR_PASSPHRASE.encode()).hexdigest()
             if (body.get('as_of') != int(self.snapshot_time.timestamp()) or body.get('network_id') != network_id
+                    or type(body.get('ingested_through')) is not int
+                    or body['ingested_through'] < body['as_of']
                     or not isinstance(body.get('results'), list)
                     or type(body.get('count')) is not int or not 0 <= body['count'] <= 10000
                     or not re.fullmatch('[0-9a-f]{64}', str(body.get('view_id')))):
@@ -214,14 +215,19 @@ class VotesLoader(object):
         if not incoming:
             return [self.process_vote(vote)]
         donors = self.source_snapshot.payload['delegates'].get(account, [])
-        if not donors:
-            raise ValueError('No historical donor weights exist for delegated votes')
-        denominator = sum(int(donor['weight']) for donor in donors)
         rows = [VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=total, voting_account=account,
                              market_key_id=self.market_key, has_delegation=True)]
         if total > incoming:
             rows.append(VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=total - incoming,
                                      voting_account=account, market_key_id=self.market_key))
+        # The complete Upvote snapshot emits positive weights only. After the
+        # last donor leaves, a residual Classic dICE vote can still be open.
+        # As in Classic, preserve the gross row, paying only the own portion.
+        if not donors:
+            if not isinstance(self.source_snapshot.payload.get('sources'), list):
+                raise ValueError('Missing historical donor population')
+            return rows
+        denominator = sum(int(donor['weight']) for donor in donors)
         units = int(incoming * 10000000)
         for donor in donors:
             allocated = units * int(donor['weight']) // denominator
@@ -251,17 +257,7 @@ class VotesLoader(object):
         return list(aggregated.values())
 
     def save_all_items(self, processed):
-        if self.source_snapshot is not None:
-            VoteSnapshot.objects.bulk_create(processed, batch_size=5000)
-            return
-        try:
-            VoteSnapshot.objects.bulk_create(processed, batch_size=5000)
-        except IntegrityError:
-            for item in processed:
-                try:
-                    item.save()
-                except IntegrityError as err:
-                    sentry_sdk.capture_exception(err)
+        VoteSnapshot.objects.bulk_create(processed, batch_size=5000)
 
     def load_votes(self):
         page = 1

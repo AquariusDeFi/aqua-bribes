@@ -196,3 +196,18 @@ Project Link: [https://github.com/AquariusDeFi/aqua-bribes](https://github.com/A
 [license-shield]: https://img.shields.io/github/license/AquariusDeFi/aqua-bribes.svg?style=for-the-badge
 [license-url]: https://github.com/AquariusDeFi/aqua-bribes/blob/master/LICENSE
 [product-screenshot]: images/screenshot.png
+
+### Daily attribution handover
+
+Drain old claims and vote loaders. Apply rewards migrations through 0015 and
+verify the tracker has ingested through the snapshot before enabling contract
+attribution. Use a fresh UTC day. A retained contract snapshot or a daily source
+reservation prevents a switch back to Classic on that day. Unmarked existing
+rows require reconciliation before a reload. Do not delete receipts to retry.
+
+A complete Upvote snapshot lists only positive donor weights. After the last
+donor exits, a residual delegated vote remains in the gross audit row. As in
+Classic only the own portion enters the payable denominator. An incomplete
+snapshot or insufficient tracker progress rolls back all markets. Retry against
+the same retained source. Verify all payable donors are Stellar accounts before
+activation. Contracts can be delegates but cannot receive a Classic payout.

@@ -1,7 +1,7 @@
 import logging
 import random
 import uuid
-from datetime import timedelta
+from datetime import timedelta, timezone as utc_timezone
 from decimal import Decimal
 
 from django.conf import settings
@@ -15,7 +15,7 @@ from aquarius_bribes.bribes.models import AggregatedByAssetBribe
 from aquarius_bribes.rewards.claim_loader import ClaimLoader
 from aquarius_bribes.rewards.contract_delegation import source_snapshot, validate_source
 from aquarius_bribes.rewards.eligibility import get_payable_votes
-from aquarius_bribes.rewards.models import ClaimableBalance, ContractDelegationSnapshot, VoteSnapshot
+from aquarius_bribes.rewards.models import ClaimableBalance, ContractDelegationSnapshot, DailyVoteSource, VoteSnapshot
 from aquarius_bribes.rewards.reward_payer import RewardPayer
 from aquarius_bribes.rewards.trustees_loader import TrusteesLoader
 from aquarius_bribes.rewards.utils import SecuredWallet
@@ -35,10 +35,25 @@ LOAD_TRUSTORS_TASK_TTL = 60 * 60 * 10
 PAY_REWARDS_TASK_TTL = int(PAYREWARD_TIME_LIMIT.total_seconds()) + 60 * 5
 
 
+def _daily_source(day, contract):
+    # Call inside atomic. The primary key also serializes first use of a day.
+    guard, _ = DailyVoteSource.objects.select_for_update().get_or_create(day=day, defaults={'contract': contract})
+    retained = ContractDelegationSnapshot.objects.filter(day=day).exists()
+    if guard.contract != contract or (retained and not contract):
+        raise ValueError('Cannot change daily vote source')
+    if not retained and not guard.classic_loaded and VoteSnapshot.objects.filter(snapshot_time=day).exists():
+        raise ValueError('Verify existing vote source before reloading a legacy day')
+    return guard
+
+
 @celery_app.task(ignore_result=True)
+@transaction.atomic
 def task_make_claims_snapshot():
-    snapshot_time = timezone.now()
-    snapshot_time = snapshot_time.replace(minute=0, second=0, microsecond=0, hour=0)
+    if getattr(settings, 'CONTRACT_DELEGATION_SNAPSHOTS_ENABLED', False):
+        raise ValueError('Classic claims disabled for contract vote source')
+    snapshot_time = timezone.now().astimezone(utc_timezone.utc).replace(minute=0, second=0, microsecond=0, hour=0)
+    if _daily_source(snapshot_time.date(), False).classic_loaded:
+        return
 
     for asset, delegated_asset in settings.DELEGATABLE_ASSETS:
         ClaimableBalance.objects.filter(asset_code=asset.code, asset_issuer=asset.issuer).filter(
@@ -68,16 +83,21 @@ def task_run_load_votes():
 def task_load_votes(snapshot_time=None):
     cache.set(LOAD_VOTES_TASK_ACTIVE_KEY, True, LOAD_VOTES_TASK_TTL)
     try:
+        now = (snapshot_time or timezone.now()).astimezone(utc_timezone.utc)
+        day = now.date()
         if getattr(settings, 'CONTRACT_DELEGATION_SNAPSHOTS_ENABLED', False):
-            now = snapshot_time or timezone.now()
             if not AggregatedByAssetBribe.objects.filter(start_at__lte=now, stop_at__gt=now).exists():
                 return
-            source = source_snapshot(snapshot_time)
+            # Commit the source choice before capturing an immutable remote day.
+            with transaction.atomic():
+                _daily_source(day, True)
+            source = source_snapshot(snapshot_time, day=day)
             at = validate_source(source.source_id, source.payload)
             markets = sorted(AggregatedByAssetBribe.objects.filter(
                 start_at__lte=at, stop_at__gt=at,
             ).values_list('market_key', flat=True).distinct())
             with transaction.atomic():
+                _daily_source(day, True)
                 source = ContractDelegationSnapshot.objects.select_for_update().get(pk=source.pk)
                 if source.votes_loaded:
                     if source.loaded_markets != markets:
@@ -91,14 +111,23 @@ def task_load_votes(snapshot_time=None):
                 source.loaded_markets = markets
                 source.save(update_fields=['votes_loaded', 'loaded_markets'])
             return
-        if snapshot_time is None:
-            snapshot_time = timezone.now().replace(minute=0, second=0, microsecond=0)
-        task_make_claims_snapshot()
-        markets = AggregatedByAssetBribe.objects.filter(
-            start_at__lte=snapshot_time, stop_at__gt=snapshot_time,
-        ).values_list('market_key', flat=True).distinct()
-        for market_key in markets:
-            VotesLoader(market_key, snapshot_time).load_votes()
+        with transaction.atomic():
+            guard = _daily_source(day, False)
+            if guard.classic_loaded:
+                return
+            if timezone.now().astimezone(utc_timezone.utc).date() != day:
+                raise ValueError('Classic claims require the current UTC day')
+            at = now if snapshot_time else now.replace(minute=0, second=0, microsecond=0)
+            task_make_claims_snapshot()
+            markets = AggregatedByAssetBribe.objects.filter(
+                start_at__lte=at, stop_at__gt=at,
+            ).values_list('market_key', flat=True).distinct()
+            for market_key in markets:
+                VotesLoader(market_key, at).load_votes()
+            if timezone.now().astimezone(utc_timezone.utc).date() != day:
+                raise ValueError('Classic vote load crossed the UTC day boundary')
+            guard.classic_loaded = True
+            guard.save(update_fields=['classic_loaded'])
     finally:
         cache.set(LOAD_VOTES_TASK_ACTIVE_KEY, False, None)
 

@@ -5,7 +5,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from stellar_sdk import Asset, Keypair, StrKey
 
@@ -101,6 +101,58 @@ class ContractAttributionTests(TestCase):
             self.load(self.snapshot([]))
         self.assertFalse(VoteSnapshot.objects.exists())
 
+    @override_settings(CONTRACT_DELEGATION_SNAPSHOTS_ENABLED=True)
+    def test_last_donor_left_only_own_share_pays_and_other_market_still_loads(self):
+        other = MarketKey.objects.create(market_key=C)
+        record = self.snapshot()
+        record.payload.update(sources=[], delegates={})
+        record.source_id = hashlib.sha256(json.dumps(record.payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        record.save()
+        markets = sorted([self.market.pk, other.pk])
+
+        def page(loader, number):
+            if number > 1:
+                return []
+            incoming = '100' if loader.market_key == self.market.pk else '0'
+            return [{'voting_account': B, 'votes_value': str(50 + int(incoming)), 'asset_votes': [
+                {'asset': f'upvoteICE:{ISSUER}', 'votes_value': '50'},
+                {'asset': f'dICE:{ISSUER}', 'votes_value': incoming},
+            ]}]
+
+        with (
+            patch('aquarius_bribes.rewards.tasks.AggregatedByAssetBribe.objects.filter') as active,
+            patch.object(VotesLoader, '_get_page', page),
+        ):
+            active.return_value.exists.return_value = True
+            active.return_value.values_list.return_value.distinct.return_value = markets
+            task_load_votes(AT)
+            task_load_votes(AT)
+        record.refresh_from_db()
+        self.assertTrue(record.votes_loaded)
+        self.assertEqual(VoteSnapshot.objects.get(has_delegation=True).votes_value, 150)
+        payable = VoteSnapshot.objects.filter(has_delegation=False)
+        self.assertEqual(sorted(payable.values_list('market_key_id', 'votes_value')), [(k, 50) for k in markets])
+
+    @override_settings(CONTRACT_DELEGATION_SNAPSHOTS_ENABLED=False)
+    def test_retained_contract_day_blocks_classic_before_claims(self):
+        self.snapshot()
+        with patch('aquarius_bribes.rewards.tasks.ClaimLoader') as claims:
+            with self.assertRaisesRegex(ValueError, 'source'):
+                task_load_votes(AT)
+            claims.assert_not_called()
+
+    @override_settings(CONTRACT_DELEGATION_SNAPSHOTS_ENABLED=True)
+    def test_classic_rows_block_contract_before_capture(self):
+        VoteSnapshot.objects.create(snapshot_time=AT.date(), market_key=self.market, voting_account=B, votes_value=1)
+        with (
+            patch('aquarius_bribes.rewards.tasks.AggregatedByAssetBribe.objects.filter') as active,
+            patch('aquarius_bribes.rewards.tasks.source_snapshot') as capture,
+        ):
+            active.return_value.exists.return_value = True
+            with self.assertRaisesRegex(ValueError, 'source'):
+                task_load_votes(AT)
+            capture.assert_not_called()
+
     def test_rounding_uses_exact_integer_weights(self):
         self.load(self.snapshot([{'donor': A, 'weight': '1'}, {'donor': C, 'weight': '2'}]), '0.0000002', '0.0000002')
         values = dict(VoteSnapshot.objects.filter(has_delegation=False).values_list('voting_account', 'votes_value'))
@@ -135,7 +187,7 @@ class ContractAttributionTests(TestCase):
         contents = {'as_of': int(AT.timestamp()), 'network_id': hashlib.sha256(PASSPHRASE.encode()).hexdigest(),
                     'market_key': self.market.pk, 'results': rows}
         identity = hashlib.sha256(json.dumps(contents, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        body = dict(contents, count=len(rows), next=None, view_id=identity)
+        body = dict(contents, ingested_through=int(AT.timestamp()), count=len(rows), next=None, view_id=identity)
         body.update(changes)
         return SimpleNamespace(json=lambda: body, raise_for_status=lambda: None)
 
@@ -152,7 +204,8 @@ class ContractAttributionTests(TestCase):
         row = {'voting_account': B, 'votes_value': '100.0000000',
                'asset_votes': [{'asset': '{0}:{1}'.format(INCOMING.code, ISSUER), 'votes_value': '100.0000000'}]}
         snapshot = self.snapshot()
-        for changes in ({'network_id': 'b' * 64}, {'count': 2}, {'view_id': 'b' * 64}):
+        for changes in ({'network_id': 'b' * 64}, {'count': 2}, {'view_id': 'b' * 64},
+                        {'ingested_through': None}, {'ingested_through': int(AT.timestamp()) - 1}):
             with self.subTest(changes=changes):
                 loader = VotesLoader(self.market.pk, AT, source_snapshot=snapshot)
                 with patch(
@@ -213,3 +266,38 @@ class ContractAttributionTests(TestCase):
         identity = hashlib.sha256(encoded).hexdigest()
         with self.assertRaises(ValueError):
             validate_source(identity, value['payload'])
+
+
+@override_settings(CONTRACT_DELEGATION_SNAPSHOTS_ENABLED=False)
+class ConcurrentLoadTests(TransactionTestCase):
+    def test_competing_classic_workers_load_once_and_block_source_change(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from django.db import connections
+
+        start = Barrier(2)
+
+        def worker():
+            try:
+                start.wait(timeout=5)
+                task_load_votes(AT)
+            finally:
+                connections.close_all()
+
+        with (
+            patch('aquarius_bribes.rewards.tasks.timezone.now', return_value=AT),
+            patch('aquarius_bribes.rewards.tasks.AggregatedByAssetBribe.objects.filter') as active,
+            patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot') as claims,
+            patch('aquarius_bribes.rewards.tasks.VotesLoader') as loader,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            active.return_value.values_list.return_value.distinct.return_value = [A]
+            workers = [pool.submit(worker) for _ in range(2)]
+            for future in workers:
+                future.result(timeout=10)
+            claims.assert_called_once()
+            loader.return_value.load_votes.assert_called_once()
+            with override_settings(CONTRACT_DELEGATION_SNAPSHOTS_ENABLED=True):
+                with self.assertRaisesRegex(ValueError, 'source'):
+                    task_load_votes(AT)
