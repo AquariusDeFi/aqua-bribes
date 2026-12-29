@@ -1,345 +1,195 @@
-from datetime import timedelta
-from decimal import ROUND_DOWN, ROUND_UP, Decimal
 import logging
-from typing import List
+from datetime import timedelta
+from decimal import ROUND_DOWN, Decimal
 
-import sentry_sdk
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
+import sentry_sdk
 from billiard.exceptions import SoftTimeLimitExceeded
+from stellar_sdk import RequestsClient, StrKey
 from stellar_sdk.exceptions import BaseHorizonError, NotFoundError
-from stellar_sdk.exceptions import ConnectionError as StellarConnectionError
 from stellar_sdk.transaction_builder import TransactionBuilder, TransactionEnvelope
 
 from aquarius_bribes.bribes.utils import get_horizon
-from aquarius_bribes.rewards.models import Payout
+from aquarius_bribes.rewards.models import DailyVoteSource, Payout, VoteSnapshot
+from aquarius_bribes.rewards.period import payout_digest
 
 logger = logging.getLogger(__name__)
 
+UNKNOWN = ('timeout', 'unknown_response_no_successful_field')
 
-class BaseRewardPayer(object):
-    payout_class = None
 
+class RewardPayer:
     def __init__(self, bribe, payer_wallet, reward_asset, reward_amount, stop_at=None):
         self.bribe = bribe
         self.asset = reward_asset
         self.payer_wallet = payer_wallet
-        self.server = get_horizon()
-        self.time_before_check_timeouted_transactions = 5
+        # The SDK normally retries POST on gateway errors. Never let a
+        # transport retry obscure a possibly successful first submission.
+        client = RequestsClient(num_retries=0)
+        client._session.max_redirects = 0
+        self.server = get_horizon(client=client)
         self.stop_at = stop_at
         self.reward_amount = reward_amount
-        # Vote IDs that hit a build_failure in this run. Marked retryable across
-        # runs by _clean_rewards, but skipped within the current pay_reward loop
-        # so a persistent horizon outage can't infinitely re-enqueue the same page.
-        self._build_failure_vote_ids: set = set()
-
-    def _clean_rewards(self, rewards):
-        raise NotImplementedError()
-
-    def _get_reward_page(self, rewards):
-        qs = self._clean_rewards(rewards)
-        if self._build_failure_vote_ids:
-            qs = qs.exclude(id__in=self._build_failure_vote_ids)
-        return list(qs[:100])
-
-    def _get_memo(self):
-        raise NotImplementedError()
-
-    def _get_builder(self):
-        server_account = self.server.load_account(self.payer_wallet.public_key)
-        base_fee = settings.BASE_FEE
-
-        memo = self._get_memo()
-
-        builder = TransactionBuilder(
-            source_account=server_account,
-            network_passphrase=settings.STELLAR_PASSPHRASE,
-            base_fee=base_fee,
-        ).add_text_memo(memo)
-        return builder
-
-    def _get_payout_instance(self, reward, total_votes):
-        raise NotImplementedError()
-
-    def _generate_payouts(self, rewards_page: List, total_votes):
-        payouts = []
-        for reward in rewards_page:
-            payouts.append(
-                self._get_payout_instance(reward, total_votes),
-            )
-        return payouts
-
-    def _append_payment_op(self, builder, payout):
-        raise NotImplementedError()
 
     def _build_transaction(self, payouts) -> TransactionEnvelope:
-        builder = self._get_builder()
-
+        builder = TransactionBuilder(
+            source_account=self.server.load_account(self.payer_wallet.public_key),
+            network_passphrase=settings.STELLAR_PASSPHRASE,
+            base_fee=settings.BASE_FEE,
+        ).add_text_memo(self.memo)
         for payout in payouts:
-            self._append_payment_op(builder, payout)
-
+            builder.append_payment_op(
+                destination=payout.vote_snapshot.voting_account,
+                asset=self.bribe.asset,
+                source=self.payer_wallet.public_key,
+                amount=payout.reward_amount,
+            )
         return builder.build()
 
-    def _process_page(self, rewards_page: List, total_votes):
-        payouts = self._generate_payouts(rewards_page, total_votes)
-        transaction_envelope = None
-
-        try:
-            # workaround to avoid fails because of unstable horizon
-            transaction_envelope = self._build_transaction(payouts)
-        except Exception as build_exc:  # noqa: BLE001 — intentional broad catch; we persist + log, do not silently swallow
-            bribe_id = getattr(self.bribe, 'id', None)
-            page_size = len(payouts)
-            stop_at = self.stop_at
-            logger.exception(
-                'Failed to build payout transaction',
-                extra={'bribe_id': bribe_id, 'page_size': page_size, 'stop_at': stop_at},
+    def prepare(self, votes, total_votes):
+        payouts = []
+        if votes:
+            self.memo = self.bribe.market_key.payout_memo
+        for vote in votes:
+            if not StrKey.is_valid_ed25519_public_key(vote.voting_account):
+                raise ValueError('Invalid voting account')
+            amount = (self.reward_amount * vote.votes_value / total_votes).quantize(
+                Decimal('0.0000000'), rounding=ROUND_DOWN,
             )
-            sentry_sdk.capture_exception(build_exc)
-
-            message = 'build_failure: {}: {}'.format(
-                type(build_exc).__name__, str(build_exc)[:200],
-            )
-            for payout in payouts:
-                payout.stellar_transaction_id = ''
-                payout.status = self.payout_class.STATUS_FAILED
-                payout.message = message
-            self.payout_class.objects.bulk_create(payouts)
-            self._build_failure_vote_ids.update(
-                p.vote_snapshot_id for p in payouts
-            )
-            return
-
-        transaction_envelope.sign(self.payer_wallet.secret)
-
-        try:
-            response = self.server.submit_transaction(transaction_envelope)
-
-            if response.get('successful', False):
-                for payout in payouts:
-                    payout.stellar_transaction_id = response['hash']
-                self.payout_class.objects.bulk_create(payouts)
-            else:
-                for payout in payouts:
-                    payout.stellar_transaction_id = response.get('hash', '') or transaction_envelope.hash_hex()
-                    payout.status = self.payout_class.STATUS_FAILED
-                    payout.message = 'unknown_response_no_successful_field'
-                self.payout_class.objects.bulk_create(payouts)
-                # Keep this page held until a later hash lookup establishes
-                # its outcome. The in-run skip also protects other subclasses
-                # from re-enqueuing it in the current pay_reward loop.
-                self._build_failure_vote_ids.update(
-                    p.vote_snapshot_id for p in payouts
-                )
-        except SoftTimeLimitExceeded:
-            for payout in payouts:
-                payout.stellar_transaction_id = transaction_envelope.hash_hex()
-                payout.status = self.payout_class.STATUS_FAILED
-                payout.message = 'timeout'
-            self.payout_class.objects.bulk_create(payouts)
-        except StellarConnectionError:
-            # Network layer failed mid-submit — the tx may or may not have
-            # reached Horizon. Persist with the envelope hash and `timeout`
-            # message so the next run re-checks it (same treatment as
-            # SoftTimeLimitExceeded).
-            for payout in payouts:
-                payout.stellar_transaction_id = transaction_envelope.hash_hex()
-                payout.status = self.payout_class.STATUS_FAILED
-                payout.message = 'timeout'
-            self.payout_class.objects.bulk_create(payouts)
-        except BaseHorizonError as submit_exc:
-            if getattr(submit_exc, 'status', None) in range(500, 600):
-                for payout in payouts:
-                    payout.stellar_transaction_id = transaction_envelope.hash_hex()
-                    payout.status = self.payout_class.STATUS_FAILED
-                    payout.message = 'timeout'
-                self.payout_class.objects.bulk_create(payouts)
-            else:
-                failed_payouts = []
-
-                if submit_exc.extras:
-                    operation_fail_reasons = submit_exc.extras.get('result_codes', {}).get('operations', [])
-                else:
-                    operation_fail_reasons = None
-                if not operation_fail_reasons:
-                    if submit_exc.extras:
-                        # Horizon returned a JSON body with result_codes but
-                        # no transaction-level code. Unknown submit outcome —
-                        # treat as `timeout` (5-min grace then re-verify).
-                        # This preserves the "Horizon definitely has the tx"
-                        # semantics of `unknown_response_no_successful_field`
-                        # only for the response.get('successful') else-branch
-                        # below, where the response body WAS received.
-                        operation_fail_reasons = submit_exc.extras.get('result_codes', {}).get(
-                            'transaction', 'timeout',
-                        )
-                    else:
-                        # No reliable result codes: keep the hash for delayed
-                        # reconciliation. A missing lookup remains unknown even
-                        # after the timeout grace period.
-                        operation_fail_reasons = 'timeout'
-
-                    operation_fail_reasons = [operation_fail_reasons] * len(payouts)
-
-                for index, code in enumerate(operation_fail_reasons):
-                    if code != 'op_success':
-                        payouts[index].message = code
-                        payouts[index].status = self.payout_class.STATUS_FAILED
-                        failed_payouts.append(payouts[index])
-                    payouts[index].stellar_transaction_id = transaction_envelope.hash_hex()
-
-                if operation_fail_reasons:
-                    self.payout_class.objects.bulk_create(failed_payouts)
-                    # In-run skip for any FAILED payout — `tx_bad_*` codes are
-                    # retryable across runs via `_clean_rewards`, and without
-                    # this set the while-loop in `pay_reward` would re-enqueue
-                    # the same page forever when stop_at is None. Adding
-                    # non-retryable codes (`timeout`, most op_*) too is a safe
-                    # no-op — they're already excluded by `failed_by_unkown_reason`.
-                    self._build_failure_vote_ids.update(
-                        p.vote_snapshot_id for p in failed_payouts
-                    )
-        except Exception as unknown_exc:
-            # Unexpected exception after the envelope was signed. We don't
-            # know whether submit_transaction reached Horizon — raw str(exc)
-            # is neither in the re-verification list nor in the retryable
-            # set, so persisting it silently drops the voter from all future
-            # runs. Capture to Sentry for observability and persist with the
-            # envelope hash + `timeout` so `_clean_failed_payouts` keeps the
-            # 5-min grace before re-checking the hash on Horizon. Using the
-            # The timeout marker preserves the hash and delayed reconciliation;
-            # a missing or unavailable lookup must not authorize another payment.
-            logger.exception(
-                'Unexpected error submitting payout transaction',
-                extra={'bribe_id': getattr(self.bribe, 'id', None)},
-            )
-            sentry_sdk.capture_exception(unknown_exc)
-            for payout in payouts:
-                payout.stellar_transaction_id = transaction_envelope.hash_hex()
-                payout.status = self.payout_class.STATUS_FAILED
-                payout.message = 'timeout'
-            self.payout_class.objects.bulk_create(payouts)
+            if not 0 < amount <= Decimal('922337203685.4775807'):
+                raise ValueError('Invalid payment amount')
+            payouts.append(Payout(
+                vote_snapshot=vote, bribe=self.bribe, asset_code=self.asset.code,
+                asset_issuer=self.asset.issuer or '', reward_amount=amount,
+            ))
+        return payouts
 
     def _clean_failed_payouts(self, rewards):
-        # Reconcile every failed attempt carrying a submitted hash before
-        # another payment is allowed. Unavailable results remain unknown.
-        #
-        # Timeout attempts wait five minutes before the first lookup to avoid
-        # rapid checks during indexing lag. Unverified responses are checked on
-        # the next run without that delay.
-        # Neither elapsed time nor a missing lookup proves that a payment failed.
-        timeout_cutoff = (
-            timezone.now()
-            - timedelta(minutes=self.time_before_check_timeouted_transactions)
-        )
-        # Reconcile only unresolved failures. Keep the status guard on writes
-        # too, so a later lookup cannot change a previously confirmed payout.
-        uncertain_transactions = rewards.filter(
-            payout__status=self.payout_class.STATUS_FAILED,
-            payout__stellar_transaction_id__gt='',
+        uncertain = Payout.objects.filter(
+            vote_snapshot__in=rewards, status=Payout.STATUS_FAILED, stellar_transaction_id__gt='',
         ).filter(
-            models.Q(payout__message='unknown_response_no_successful_field')
-            | (
-                models.Q(payout__message='timeout')
-                & models.Q(payout__created_at__lte=timeout_cutoff)
-            )
-        ).values_list(
-            'payout__stellar_transaction_id', flat=True
-        ).distinct()
-
-        for tx_hash in uncertain_transactions:
-            try:
-                tx_data = self.server.transactions().transaction(tx_hash).call()
-
-                if tx_data.get('successful') is True:
-                    self.payout_class.objects.filter(
-                        stellar_transaction_id=tx_hash,
-                        status=self.payout_class.STATUS_FAILED,
-                    ).update(
-                        status=self.payout_class.STATUS_SUCCESS,
-                        message='reverified_after_timeout',
-                    )
-                elif tx_data.get('successful') is False:
-                    self.payout_class.objects.filter(
-                        stellar_transaction_id=tx_hash,
-                        status=self.payout_class.STATUS_FAILED,
-                    ).delete()
-            except NotFoundError:
-                # A missing Horizon result does not prove the payment failed.
-                continue
-
-    def _exclude_small_votes(self, votes, total_votes):
-        min_votes_value = Decimal(Decimal("0.0000001") * total_votes / self.reward_amount).quantize(
-            Decimal('0.0000001'), rounding=ROUND_UP,
+            models.Q(message='unknown_response_no_successful_field')
+            | models.Q(message='timeout', created_at__lte=timezone.now() - timedelta(minutes=5)),
         )
-        return votes.filter(votes_value__gte=min_votes_value)
+        for tx_hash in uncertain.values_list('stellar_transaction_id', flat=True).distinct():
+            try:
+                result = self.server.transactions().transaction(tx_hash).call()
+            except NotFoundError:
+                continue
+            if result.get('hash') != tx_hash:
+                continue
+            pending = uncertain.filter(stellar_transaction_id=tx_hash)
+            if result.get('successful') is True:
+                pending.update(status=Payout.STATUS_SUCCESS, message='reverified_after_timeout')
+            elif result.get('successful') is False:
+                pending.update(message='confirmed_failed')
 
-    def pay_reward(self, votes, total_votes=None):
-        self._clean_failed_payouts(votes)
+    def reconcile_day(self, day):
+        self._clean_failed_payouts(VoteSnapshot.objects.filter(snapshot_time=day))
+        self._require_known_outcomes(day)
 
-        if total_votes is None:
-            total_votes = votes.aggregate(
-                total_votes=models.Sum('votes_value'),
-            )['total_votes']
-            votes = self._exclude_small_votes(votes, total_votes)
-
-        page = self._get_reward_page(votes)
-        while page:
-            if self.stop_at and timezone.now() > self.stop_at:
-                return
-
-            self._process_page(page, total_votes)
-            page = self._get_reward_page(votes)
-
-
-class RewardPayer(BaseRewardPayer):
-    payout_class = Payout
+    @staticmethod
+    def _require_known_outcomes(day):
+        if Payout.objects.filter(
+            vote_snapshot__snapshot_time=day, status=Payout.STATUS_FAILED, message__in=UNKNOWN,
+        ).exists():
+            raise ValueError(f'{day}: unresolved payout submission')
 
     def _clean_rewards(self, rewards):
-        qs = rewards
-
-        # build_failure: transient error during envelope construction (Horizon timeout,
-        # account load flake, etc.). Must stay retryable so the next hourly run can recover.
-        # Unknown submit responses stay held until reconciliation establishes
-        # success or deletes the failed attempt after a confirmed failure.
-        retryable_failure = models.Q(message__in=[
-            'tx_bad_auth', 'tx_bad_seq', 'tx_insufficient_balance', 'tx_insufficient_fee',
-        ]) | models.Q(message__startswith='build_failure:')
-        failed_by_unkown_reason = self.payout_class.objects.filter(
-            bribe=self.bribe, vote_snapshot__in=qs,
-        ).exclude(
-            retryable_failure, status=self.payout_class.STATUS_FAILED,
-        ).values_list('vote_snapshot_id').distinct()
-        qs = qs.exclude(id__in=failed_by_unkown_reason)
-
-        already_payed = rewards.filter(
-            payout__status=self.payout_class.STATUS_SUCCESS, payout__bribe=self.bribe,
-        ).values_list('id', flat=True)
-        qs = qs.exclude(id__in=already_payed)
-
-        return qs
-
-    def _get_memo(self):
-        return self.bribe.market_key.payout_memo
-
-    def _get_payout_instance(self, vote, total_votes):
-        reward_amount = (self.reward_amount * vote.votes_value / total_votes)
-        reward_amount = reward_amount.quantize(Decimal('0.0000000'), rounding=ROUND_DOWN)
-        return self.payout_class(
-            vote_snapshot=vote,
-            bribe=self.bribe,
-            asset_code=self.asset.code,
-            asset_issuer=self.asset.issuer or '',
-            reward_amount=reward_amount,
-            status=self.payout_class.STATUS_SUCCESS,
+        held = Payout.objects.filter(bribe=self.bribe).exclude(
+            models.Q(message='confirmed_failed')
+            | models.Q(message__startswith='build_failure:', stellar_transaction_id=''),
+            status=Payout.STATUS_FAILED,
         )
+        return rewards.exclude(pk__in=held.values('vote_snapshot_id'))
 
-    def _append_payment_op(self, builder, payout):
-        builder.append_payment_op(
-            destination=payout.vote_snapshot.voting_account,
-            asset=self.bribe.asset,
-            source=self.payer_wallet.public_key,
-            amount=payout.reward_amount,
-        )
+    @transaction.atomic(durable=True)
+    def _reserve(self, day, batch_digest, page, tx_hash):
+        # The cache lease may expire. Serialize check + insert on the day row,
+        # and commit the exact envelope hash BEFORE any network submission.
+        guard = DailyVoteSource.objects.select_for_update().get(day=day)
+        if (not guard.vote_digest or guard.payout_plan.get('votes') != guard.vote_digest
+                or guard.payout_plan.get('bribes', {}).get(str(self.bribe.pk)) != batch_digest):
+            raise ValueError(f'{day}: unverified payout batch')
+        self._require_known_outcomes(day)
+        votes = VoteSnapshot.objects.filter(snapshot_time=day, pk__in=[p.vote_snapshot_id for p in page])
+        if self._clean_rewards(votes).count() != len(page):
+            raise ValueError(f'{day}: concurrent payout or changed vote')
+        for payout in page:
+            payout.status = Payout.STATUS_FAILED
+            payout.stellar_transaction_id = tx_hash
+            payout.message = 'timeout'
+        Payout.objects.bulk_create(page)
+
+    def _process_page(self, day, batch_digest, page):
+        try:
+            envelope = self._build_transaction(page)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('Failed to build payout transaction', extra={'bribe_id': self.bribe.pk})
+            sentry_sdk.capture_exception(exc)
+            for payout in page:
+                payout.status = Payout.STATUS_FAILED
+                payout.message = f'build_failure: {type(exc).__name__}: {str(exc)[:200]}'
+            Payout.objects.bulk_create(page)
+            return False
+
+        tx_hash = envelope.hash_hex()
+        envelope.sign(self.payer_wallet.secret)
+        self._reserve(day, batch_digest, page, tx_hash)
+        pending = Payout.objects.filter(pk__in=[p.pk for p in page], status=Payout.STATUS_FAILED, message='timeout')
+        try:
+            response = self.server.submit_transaction(envelope)
+        except SoftTimeLimitExceeded:
+            raise
+        except BaseHorizonError as exc:
+            # Only a definitive rejection can release any part of this page.
+            # A gateway error can include misleading result codes.
+            if exc.status == 400 and exc.extras:
+                codes = exc.extras.get('result_codes', {})
+                operations = codes.get('operations')
+                if (codes.get('transaction') == 'tx_failed' and isinstance(operations, list)
+                        and len(operations) == len(page) and any(code != 'op_success' for code in operations)
+                        and all(isinstance(code, str) and code.startswith('op_') for code in operations)):
+                    with transaction.atomic():
+                        for payout, code in zip(page, operations):
+                            pending.filter(pk=payout.pk).update(
+                                message='confirmed_failed' if code == 'op_success' else code,
+                            )
+                elif codes.get('transaction') in (
+                    'tx_bad_auth', 'tx_insufficient_balance', 'tx_insufficient_fee',
+                ):
+                    pending.update(message='confirmed_failed')
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('Unexpected payout submit error', extra={'bribe_id': self.bribe.pk})
+            sentry_sdk.capture_exception(exc)
+            return False
+
+        if response.get('successful') is True and response.get('hash') == tx_hash:
+            return pending.update(status=Payout.STATUS_SUCCESS, message='') == len(page)
+        pending.update(message='unknown_response_no_successful_field')
+        return False
+
+    def pending(self, payouts, day):
+        # Resolve all prior payment decisions for every market before the first
+        # build. The reservation repeats the concurrency check under a row lock.
+        votes = VoteSnapshot.objects.filter(snapshot_time=day, pk__in=[p.vote_snapshot_id for p in payouts])
+        if votes.count() != len(payouts):
+            raise ValueError(f'{day}: changed payout population')
+        return set(self._clean_rewards(votes).values_list('pk', flat=True))
+
+    def pay_reward(self, payouts, remaining, *, day):
+        """Execute only the fully calculated batch recorded for this incentive."""
+        batch_digest = payout_digest(self.bribe, payouts)
+        unpaid = [p for p in payouts if p.vote_snapshot_id in remaining]
+        for offset in range(0, len(unpaid), 100):
+            if self.stop_at and timezone.now() > self.stop_at:
+                return False
+            if not self._process_page(day, batch_digest, unpaid[offset:offset + 100]):
+                return False
+        return True
