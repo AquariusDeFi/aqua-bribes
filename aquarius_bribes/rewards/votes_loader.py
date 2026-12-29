@@ -24,7 +24,9 @@ class VotesLoader(object):
         self.market_key = market_key
         self.snapshot_time = snapshot_time
         self.source_snapshot = source_snapshot
-        self._contract_has_next = None
+        self._has_next = None
+        self._classic_accounts = set()
+        self._classic_count = None
         self._contract_view = None
         self._contract_count = None
         self._contract_rows = []
@@ -47,15 +49,20 @@ class VotesLoader(object):
             + ('&include_assets=1' if self.source_snapshot is not None else ''),
             timeout=timeout,
         )
+        response.raise_for_status()
+        body = response.json()
+        rows = body.get('results')
+        if not isinstance(rows, list) or type(body.get('count')) is not int or 'next' not in body:
+            raise ValueError('Incomplete voting page')
+        self._has_next = body['next'] is not None
+        if self._has_next and (not rows or not isinstance(body['next'], str) or not body['next']):
+            raise ValueError('Invalid intermediate voting page')
         if self.source_snapshot is not None:
-            response.raise_for_status()
-            body = response.json()
             network_id = hashlib.sha256(settings.STELLAR_PASSPHRASE.encode()).hexdigest()
             if (body.get('as_of') != int(self.snapshot_time.timestamp()) or body.get('network_id') != network_id
                     or type(body.get('ingested_through')) is not int
                     or body['ingested_through'] < body['as_of']
-                    or not isinstance(body.get('results'), list)
-                    or type(body.get('count')) is not int or not 0 <= body['count'] <= 10000
+                    or not 0 <= body['count'] <= 10000
                     or not re.fullmatch('[0-9a-f]{64}', str(body.get('view_id')))):
                 raise ValueError('Voting source did not confirm the pinned time, network and complete view')
             if self._contract_view is None:
@@ -65,10 +72,7 @@ class VotesLoader(object):
             self._contract_rows.extend(body['results'])
             if len(self._contract_rows) > self._contract_count:
                 raise ValueError('Voting source returned more rows than its declared population')
-            self._contract_has_next = body.get('next') is not None
-            if self._contract_has_next and not body['results']:
-                raise ValueError('Empty intermediate vote page')
-            if not self._contract_has_next:
+            if not self._has_next:
                 contents = {'as_of': body['as_of'], 'network_id': network_id,
                             'market_key': str(self.market_key), 'results': self._contract_rows}
                 encoded = json.dumps(contents, sort_keys=True, separators=(',', ':')).encode()
@@ -76,7 +80,17 @@ class VotesLoader(object):
                 if len(self._contract_rows) != self._contract_count or actual != self._contract_view:
                     raise ValueError('Voting source view identity or complete denominator mismatch')
             return body['results']
-        return response.json().get('results', [])
+        if self._classic_count is None:
+            self._classic_count = body['count']
+        for row in rows:
+            if row['voting_account'] in self._classic_accounts:
+                raise ValueError('Duplicate Classic voting account')
+            self._classic_accounts.add(row['voting_account'])
+        seen = len(self._classic_accounts)
+        if (body['count'] != self._classic_count or seen > self._classic_count
+                or self._has_next != (seen < self._classic_count)):
+            raise ValueError('Incomplete Classic vote view')
+        return rows
 
     def process_vote(self, vote):
         return VoteSnapshot(
@@ -279,7 +293,7 @@ class VotesLoader(object):
                         self.process_vote(vote)
                     )
 
-            if self.source_snapshot is not None and self._contract_has_next is False:
+            if self._has_next is False:
                 break
             page += 1
             votes = self._get_page(page)

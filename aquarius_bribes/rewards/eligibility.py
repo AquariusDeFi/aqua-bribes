@@ -75,7 +75,7 @@ def get_payable_votes(bribe, snapshot_date, reward_amount=None, asset_holder_cac
             params=[list(accounts)],
         )
 
-    votes = votes.exclude(has_delegation=True)
+    votes = votes.filter(has_delegation=False, votes_value__gt=0)
 
     total_votes_pre_dust = votes.aggregate(
         total=models.Sum('votes_value'),

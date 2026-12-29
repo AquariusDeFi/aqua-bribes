@@ -153,10 +153,50 @@ class ContractAttributionTests(TestCase):
                 task_load_votes(AT)
             capture.assert_not_called()
 
+    @override_settings(CONTRACT_DELEGATION_SNAPSHOTS_ENABLED=False)
+    def test_classic_second_page_error_does_not_seal_partial_day(self):
+        from unittest.mock import Mock
+
+        def page(account, following):
+            response = Mock()
+            response.json.return_value = dict(count=2, next=following,
+                                              results=[dict(voting_account=account, votes_value='5')])
+            return response
+
+        bad = Mock()
+        bad.raise_for_status.side_effect = ValueError('503')
+        bad.json.return_value = {'detail': 'Unavailable'}
+        with (
+            patch('aquarius_bribes.rewards.tasks.timezone.now', return_value=AT),
+            patch('aquarius_bribes.rewards.tasks.task_make_claims_snapshot'),
+            patch('aquarius_bribes.rewards.tasks.AggregatedByAssetBribe.objects.filter') as active,
+            patch('aquarius_bribes.rewards.votes_loader.requests.get',
+                  side_effect=[page(A, 'next'), bad, page(A, 'next'), page(B, None)]) as get,
+        ):
+            active.return_value.values_list.return_value.distinct.return_value = [self.market.pk]
+            with self.assertRaisesRegex(ValueError, '503'):
+                task_load_votes(AT)
+            self.assertFalse(VoteSnapshot.objects.exists())
+            task_load_votes(AT)
+            task_load_votes(AT)
+            self.assertEqual(get.call_count, 4)
+            self.assertEqual(VoteSnapshot.objects.count(), 2)
+
     def test_rounding_uses_exact_integer_weights(self):
         self.load(self.snapshot([{'donor': A, 'weight': '1'}, {'donor': C, 'weight': '2'}]), '0.0000002', '0.0000002')
         values = dict(VoteSnapshot.objects.filter(has_delegation=False).values_list('voting_account', 'votes_value'))
         self.assertEqual(values, {A: Decimal('0'), C: Decimal('0.0000001')})
+
+    def test_only_eligible_donor_rounds_to_zero_and_stays_audit_only(self):
+        from aquarius_bribes.rewards.eligibility import get_payable_votes
+
+        self.load(self.snapshot([{'donor': A, 'weight': '1'}, {'donor': C, 'weight': '2'}]), '0.0000002', '0.0000002')
+        bribe = SimpleNamespace(market_key=self.market, asset=OWN, asset_code=OWN.code, asset_issuer=ISSUER)
+        with patch('aquarius_bribes.rewards.eligibility.get_asset_holders', return_value={A}):
+            payable, denominator = get_payable_votes(bribe, AT.date(), reward_amount=10)
+        self.assertFalse(payable.exists())
+        self.assertIsNone(denominator)
+        self.assertEqual(VoteSnapshot.objects.get(voting_account=A).votes_value, 0)
 
     def test_wrong_timestamp_or_tampered_source_is_rejected(self):
         record = self.snapshot()

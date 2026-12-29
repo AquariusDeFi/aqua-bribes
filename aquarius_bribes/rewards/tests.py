@@ -2714,7 +2714,7 @@ class OutgoingRequestBoundsTests(TestCase):
 
         loader = VotesLoader(Keypair.random().public_key, timezone.now())
         response = mock.MagicMock()
-        response.json.return_value = {'results': []}
+        response.json.return_value = {'results': [], 'count': 0, 'next': None}
 
         with mock.patch.object(votes_loader.requests, 'get', return_value=response) as get:
             self.assertEqual(loader._get_page(1), [])
