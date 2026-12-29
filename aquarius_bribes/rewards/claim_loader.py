@@ -2,7 +2,6 @@ from typing import Dict, List
 
 from django.utils import timezone
 
-from billiard.exceptions import SoftTimeLimitExceeded
 from stellar_sdk import Asset as SDKAsset
 from stellar_sdk import ClaimPredicate, RequestsClient
 
@@ -37,19 +36,19 @@ class ClaimLoader(object):
         return builder.call()['_embedded']['records']
 
     def make_claim_spanshot(self):
-        claims = self._get_page()
-
-        processed_claims = []
-        while claims:
-            try:
-                for claim in claims:
-                    processed_claims.append(self._process_claim(claim))
-
-                cursor = claims[-1]['paging_token']
-
-                claims = self._get_page(cursor=cursor)
-            except SoftTimeLimitExceeded:
-                pass
+        cursor = None
+        while True:
+            claims = self._get_page(cursor=cursor)
+            if not isinstance(claims, list):
+                raise ValueError('Missing claims page')
+            if not claims:
+                return
+            for claim in claims:
+                self._process_claim(claim)
+            next_cursor = claims[-1]['paging_token']
+            if not next_cursor or next_cursor == cursor:
+                raise ValueError('Invalid claims cursor')
+            cursor = next_cursor
 
     def _build_predicate(self, raw_predicate):
         if 'and' in raw_predicate:

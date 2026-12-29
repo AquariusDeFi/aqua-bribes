@@ -40,7 +40,7 @@ def get_payable_votes(bribe, snapshot_date, reward_amount=None, asset_holder_cac
       3. has_delegation=False (delegators routed through delegatee).
       4. (optional) If reward_amount is given: dust filter
          votes_value >= ceil(1e-7 * total_votes_pre_dust / reward_amount)
-         — exactly matches RewardPayer._exclude_small_votes.
+         before rounding individual rewards down to seven decimals.
 
     total_votes_pre_dust is the sum over the PRE-dust set (post-market,
     post-trustline, post-delegation). It is what reward arithmetic must

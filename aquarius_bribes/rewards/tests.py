@@ -19,6 +19,7 @@ from aquarius_bribes.bribes.tasks import task_aggregate_bribes, load_market_key_
 from aquarius_bribes.rewards.eligibility import get_payable_votes
 from aquarius_bribes.rewards.models import AssetHolderBalanceSnapshot, ClaimableBalance, Payout, VoteSnapshot
 from aquarius_bribes.rewards.reward_payer import RewardPayer
+from aquarius_bribes.rewards.test_payer_fixtures import pay_fixture
 from aquarius_bribes.rewards.tasks import (
     task_load_votes,
     task_make_claims_snapshot,
@@ -387,7 +388,7 @@ class BribesTests(TestCase):
         reward_period = timedelta(hours=1)
         reward_amount = bribe.daily_amount * Decimal(reward_period.total_seconds() / (24 * 3600))
         reward_payer = RewardPayer(bribe, reward_wallet, self.reward_asset, reward_amount)
-        reward_payer.pay_reward(VoteSnapshot.objects.all())
+        pay_fixture(reward_payer, VoteSnapshot.objects.all())
 
         Payout.objects.values_list('status', flat=True).distinct()
         self.assertEqual(Payout.objects.values_list('status', flat=True).distinct().count(), 1)
@@ -462,7 +463,7 @@ class BribesTests(TestCase):
         reward_period = timedelta(hours=1)
         reward_amount = bribe.daily_amount * Decimal(reward_period.total_seconds() / (24 * 3600))
         reward_payer = RewardPayer(bribe, reward_wallet, self.reward_asset, reward_amount)
-        reward_payer.pay_reward(VoteSnapshot.objects.all())
+        pay_fixture(reward_payer, VoteSnapshot.objects.all())
 
         Payout.objects.values_list('stellar_transaction_id', flat=True).distinct()
         self.assertEqual(Payout.objects.values_list('status', flat=True).distinct().count(), 1)
@@ -1891,7 +1892,7 @@ class RewardPayerResilienceTests(TestCase):
         total_votes = votes.aggregate(total=models.Sum("votes_value"))["total"]
 
         with mock.patch.object(rp_module, "sentry_sdk") as mock_sentry:
-            payer.pay_reward(votes, total_votes=total_votes)
+            pay_fixture(payer, votes, total_votes=total_votes)
 
         mock_sentry.capture_exception.assert_called()
         call_arg = mock_sentry.capture_exception.call_args[0][0]
@@ -1928,7 +1929,7 @@ class RewardPayerResilienceTests(TestCase):
         # Mock envelope for bribe2
         mock_envelope2 = mock.MagicMock()
         mock_envelope2.sign = mock.MagicMock()
-        mock_envelope2.hash_hex = mock.MagicMock(return_value="hexhex2")
+        mock_envelope2.hash_hex = mock.MagicMock(return_value="aabbcc")
 
         # Payer for bribe2 — submit_transaction returns success
         mock_server2 = mock.MagicMock()
@@ -1954,12 +1955,12 @@ class RewardPayerResilienceTests(TestCase):
             with mock.patch.object(
                 payer1, "_build_transaction", side_effect=RuntimeError("bribe1 fails")
             ):
-                payer1.pay_reward(votes1, total_votes=total1)
+                pay_fixture(payer1, votes1, total_votes=total1)
 
         with mock.patch.object(
             payer2, "_build_transaction", return_value=mock_envelope2
         ):
-            payer2.pay_reward(votes2, total_votes=total2)
+            pay_fixture(payer2, votes2, total_votes=total2)
 
         bribe2_payouts = Payout.objects.filter(bribe=bribe2)
         self.assertEqual(bribe2_payouts.count(), 1)
@@ -1997,7 +1998,7 @@ class RewardPayerResilienceTests(TestCase):
         payer.server = mock_server
 
         with mock.patch.object(payer, "_build_transaction", return_value=mock_envelope):
-            payer.pay_reward(votes, total_votes=total_votes)
+            pay_fixture(payer, votes, total_votes=total_votes)
 
         payouts = Payout.objects.filter(bribe=bribe)
         self.assertEqual(payouts.count(), 2)
@@ -2118,7 +2119,7 @@ class RewardPayerResilienceTests(TestCase):
             payer, "_build_transaction",
             side_effect=RuntimeError("horizon upstream slow"),
         ) as mock_build:
-            payer.pay_reward(votes)
+            pay_fixture(payer, votes)
 
         self.assertEqual(mock_build.call_count, 1)
         self.assertEqual(
@@ -2223,6 +2224,17 @@ class RewardPayerResilienceTests(TestCase):
                 Keypair.random().public_key, asset_code, issuer, self._at(snapshot_date, 12)
             )
 
+        from aquarius_bribes.rewards.models import DailyVoteSource, HolderCoverage
+        from aquarius_bribes.rewards.period import digest, vote_digest
+
+        DailyVoteSource.objects.create(
+            day=snapshot_date, contract=False, classic_loaded=True,
+            vote_digest=vote_digest(snapshot_date, [market1.pk, market2.pk], AggregatedByAssetBribe.objects.all()),
+        )
+        HolderCoverage.objects.create(
+            day=snapshot_date, asset_code=asset_code, asset_issuer=issuer,
+            accounts_digest=digest(sorted(AssetHolderBalanceSnapshot.objects.values_list('account', flat=True))),
+        )
         calls = []
 
         def spy_gpv(bribe, snap_date, reward_amount=None, asset_holder_cache=None):
@@ -2231,8 +2243,7 @@ class RewardPayerResilienceTests(TestCase):
 
         with mock.patch("aquarius_bribes.rewards.tasks.get_payable_votes", side_effect=spy_gpv):
             with mock.patch("aquarius_bribes.rewards.tasks.SecuredWallet"):
-                with mock.patch("aquarius_bribes.rewards.tasks.RewardPayer"):
-                    task_pay_rewards()
+                task_pay_rewards()
 
         # All calls must have received the same cache dict object (not None).
         self.assertGreaterEqual(len(calls), 2)
@@ -2293,7 +2304,7 @@ class RewardPayerResilienceTests(TestCase):
         )
         # Payout is fresh (<5 min old); the old code path would skip it.
         tx_call = mock.MagicMock()
-        tx_call.call = mock.MagicMock(return_value={"successful": True})
+        tx_call.call = mock.MagicMock(return_value={"successful": True, "hash": "landedhash"})
         transactions_builder = mock.MagicMock()
         transactions_builder.transaction = mock.MagicMock(return_value=tx_call)
         mock_server = mock.MagicMock()
@@ -2382,7 +2393,7 @@ class RewardPayerResilienceTests(TestCase):
         payer = RewardPayer(bribe, wallet, bribe.asset, Decimal("100"), stop_at=None)
         payer.server = mock_server
         with mock.patch.object(payer, "_build_transaction", return_value=mock_envelope):
-            payer.pay_reward(votes, total_votes=total_votes)
+            pay_fixture(payer, votes, total_votes=total_votes)
 
         payouts = list(Payout.objects.filter(bribe=bribe))
         self.assertEqual(len(payouts), 1)
@@ -2421,7 +2432,7 @@ class RewardPayerResilienceTests(TestCase):
         payer = RewardPayer(bribe, wallet, bribe.asset, Decimal("100"), stop_at=None)
         payer.server = mock_server
         with mock.patch.object(payer, "_build_transaction", return_value=mock_envelope):
-            payer.pay_reward(votes, total_votes=total_votes)
+            pay_fixture(payer, votes, total_votes=total_votes)
 
         payouts = list(Payout.objects.filter(bribe=bribe))
         self.assertEqual(len(payouts), 1)
@@ -2468,7 +2479,7 @@ class RewardPayerResilienceTests(TestCase):
             with mock.patch.object(
                 payer, "_build_transaction", return_value=mock_envelope
             ):
-                payer.pay_reward(votes, total_votes=total_votes)
+                pay_fixture(payer, votes, total_votes=total_votes)
 
         mock_sentry.capture_exception.assert_called()
         payouts = list(Payout.objects.filter(bribe=bribe))
@@ -2524,7 +2535,7 @@ class RewardPayerResilienceTests(TestCase):
         payer = RewardPayer(bribe, wallet, bribe.asset, Decimal("100"), stop_at=None)
         payer.server = mock_server
         with mock.patch.object(payer, "_build_transaction", return_value=mock_envelope):
-            payer.pay_reward(votes, total_votes=total_votes)
+            pay_fixture(payer, votes, total_votes=total_votes)
 
         # Fresh run persisted one FAILED Payout with message='timeout'.
         self.assertEqual(Payout.objects.filter(bribe=bribe).count(), 1)
@@ -2537,7 +2548,7 @@ class RewardPayerResilienceTests(TestCase):
         )
         payer2 = RewardPayer(bribe, wallet, bribe.asset, Decimal("100"), stop_at=None)
         payer2.server = mock_server
-        payer2.pay_reward(votes, total_votes=total_votes)
+        pay_fixture(payer2, votes, total_votes=total_votes)
 
         # Row must still exist: 5-min grace kept `_clean_failed_payouts`
         # away from the hash; _clean_rewards excluded the voter because
@@ -2583,7 +2594,7 @@ class RewardPayerResilienceTests(TestCase):
         payer.server = mock_server
         with mock.patch.object(rp_module, "sentry_sdk"):
             with mock.patch.object(payer, "_build_transaction", return_value=mock_envelope):
-                payer.pay_reward(votes, total_votes=total_votes)
+                pay_fixture(payer, votes, total_votes=total_votes)
 
         persisted = Payout.objects.get(bribe=bribe)
         self.assertEqual(persisted.message, "timeout")
@@ -2594,7 +2605,7 @@ class RewardPayerResilienceTests(TestCase):
             market_key=market, snapshot_time=snapshot_date
         )
         with mock.patch.object(rp_module, "sentry_sdk"):
-            payer2.pay_reward(votes, total_votes=total_votes)
+            pay_fixture(payer2, votes, total_votes=total_votes)
 
         self.assertEqual(Payout.objects.filter(bribe=bribe).count(), 1)
         self.assertTrue(Payout.objects.filter(pk=persisted.pk).exists())
@@ -2683,7 +2694,7 @@ class RewardPayerResilienceTests(TestCase):
             created_at=timezone.now() - timedelta(minutes=15),
         )
         tx_call = mock.MagicMock()
-        tx_call.call = mock.MagicMock(return_value={"successful": True})
+        tx_call.call = mock.MagicMock(return_value={"successful": True, "hash": "landed-hash-2"})
         transactions_builder = mock.MagicMock()
         transactions_builder.transaction = mock.MagicMock(return_value=tx_call)
         mock_server = mock.MagicMock()

@@ -88,6 +88,10 @@ class VotesLoader(object):
         if self._classic_count is None:
             self._classic_count = body['count']
         for row in rows:
+            value = Decimal(row['votes_value'])
+            if (not StrKey.is_valid_ed25519_public_key(row['voting_account']) or not value.is_finite()
+                    or value < 0 or value != value.quantize(Decimal('0.0000001'))):
+                raise ValueError('Invalid Classic vote')
             if row['voting_account'] in self._classic_accounts:
                 raise ValueError('Duplicate Classic voting account')
             self._classic_accounts.add(row['voting_account'])
@@ -126,7 +130,7 @@ class VotesLoader(object):
     def has_delegated_votes(self, voting_account):
         asset_filter = self._get_delegated_asset_filter()
 
-        date = self.snapshot_time.replace(hour=0)
+        date = self.snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
         return ClaimableBalance.objects.filter(
             loaded_at__gte=date, loaded_at__lt=date + timedelta(days=1),
         ).filter(owner=voting_account).filter(
@@ -136,7 +140,7 @@ class VotesLoader(object):
     def amount_delegated_votes(self, voting_account):
         asset_filter = self._get_delegated_asset_filter()
 
-        date = self.snapshot_time.replace(hour=0)
+        date = self.snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
         return ClaimableBalance.objects.filter(
             loaded_at__gte=date, loaded_at__lt=date + timedelta(days=1),
         ).filter(owner=voting_account).filter(
@@ -151,7 +155,7 @@ class VotesLoader(object):
 
         asset_filter = self._get_delegatable_asset_filter()
 
-        date = self.snapshot_time.replace(hour=0)
+        date = self.snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
         delegated_votes = ClaimableBalance.objects.filter(
             loaded_at__gte=date, loaded_at__lt=date + timedelta(days=1),
         ).filter(

@@ -13,6 +13,7 @@ from stellar_sdk.exceptions import BadResponseError, NotFoundError
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe, MarketKey
 from aquarius_bribes.rewards.models import Payout, VoteSnapshot
 from aquarius_bribes.rewards.reward_payer import RewardPayer
+from aquarius_bribes.rewards.test_payer_fixtures import pay_fixture
 
 
 class UnknownSubmissionTests(TestCase):
@@ -48,7 +49,7 @@ class UnknownSubmissionTests(TestCase):
         raise BadResponseError(Response(502, '<html>Bad gateway</html>', {}, 'https://offline.invalid/transactions'))
 
     def assert_unknown_lookup_does_not_repay(self, response=None, error=None):
-        self.payer().pay_reward(self.votes, total_votes=Decimal('100'))
+        pay_fixture(self.payer(), self.votes, total_votes=Decimal('100'))
         lookup = self.horizon.transactions.return_value.transaction.return_value.call
         lookup.return_value = response
         lookup.side_effect = error
@@ -56,9 +57,9 @@ class UnknownSubmissionTests(TestCase):
         with mock.patch('aquarius_bribes.rewards.reward_payer.timezone.now', return_value=later):
             if isinstance(error, BadResponseError):
                 with self.assertRaises(BadResponseError):
-                    self.payer().pay_reward(self.votes, total_votes=Decimal('100'))
+                    pay_fixture(self.payer(), self.votes, total_votes=Decimal('100'))
             else:
-                self.payer().pay_reward(self.votes, total_votes=Decimal('100'))
+                pay_fixture(self.payer(), self.votes, total_votes=Decimal('100'))
             self.assertEqual(len(self.submitted_hashes), 1)
             self.assertEqual(
                 list(Payout.objects.values_list('status', 'stellar_transaction_id')),
@@ -67,7 +68,7 @@ class UnknownSubmissionTests(TestCase):
 
             lookup.side_effect = None
             lookup.return_value = {'successful': True, 'hash': self.submitted_hashes[0]}
-            self.payer().pay_reward(self.votes, total_votes=Decimal('100'))
+            pay_fixture(self.payer(), self.votes, total_votes=Decimal('100'))
 
         self.assertEqual(len(self.submitted_hashes), 1)
         self.horizon.transactions.return_value.transaction.assert_called_with(self.submitted_hashes[0])
@@ -112,8 +113,10 @@ class UnknownSubmissionTests(TestCase):
         return {}
 
     def test_confirmed_failed_transaction_can_be_retried(self):
-        self.payer().pay_reward(self.votes, total_votes=Decimal('100'))
-        self.horizon.transactions.return_value.transaction.return_value.call.return_value = {'successful': False}
+        pay_fixture(self.payer(), self.votes, total_votes=Decimal('100'))
+        self.horizon.transactions.return_value.transaction.return_value.call.return_value = {
+            'successful': False, 'hash': self.submitted_hashes[0],
+        }
 
         def submit_success(envelope):
             self.submitted_hashes.append(envelope.hash_hex())
@@ -122,10 +125,10 @@ class UnknownSubmissionTests(TestCase):
         self.horizon.submit_transaction.side_effect = submit_success
         later = timezone.now() + timedelta(minutes=6)
         with mock.patch('aquarius_bribes.rewards.reward_payer.timezone.now', return_value=later):
-            self.payer().pay_reward(self.votes, total_votes=Decimal('100'))
+            pay_fixture(self.payer(), self.votes, total_votes=Decimal('100'))
 
         self.assertEqual(len(self.submitted_hashes), 2)
         self.assertEqual(
             list(Payout.objects.values_list('status', 'stellar_transaction_id')),
-            [(Payout.STATUS_SUCCESS, self.submitted_hashes[1])],
+            [(Payout.STATUS_FAILED, self.submitted_hashes[0]), (Payout.STATUS_SUCCESS, self.submitted_hashes[1])],
         )
