@@ -17,4 +17,4 @@ services:
     command: bash -c "/code/scripts/wait-for-it.sh db:5432 -t 60 && . /code/scripts/runtests.sh"
     environment:
       DATABASE_URL: "postgres://test:test@db/test"
-      DJANGO_SETTINGS_MODULE: "config.settings.dev"
+      DJANGO_SETTINGS_MODULE: "config.settings.test"

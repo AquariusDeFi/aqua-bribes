@@ -200,6 +200,25 @@ class AssetHolderBalanceSnapshot(models.Model):
         )
 
 
+class DailyVoteSource(models.Model):
+    day = models.DateField(primary_key=True)
+    contract = models.BooleanField()
+    classic_loaded = models.BooleanField(default=False)
+    # Blank on legacy or incomplete days. Never infer completion from existing rows.
+    vote_digest = models.CharField(max_length=64, blank=True)
+    payout_plan = models.JSONField(default=dict)
+
+
+class HolderCoverage(models.Model):
+    day = models.DateField()
+    asset_code = models.CharField(max_length=12)
+    asset_issuer = models.CharField(max_length=56)
+    accounts_digest = models.CharField(max_length=64)
+
+    class Meta:
+        unique_together = (('day', 'asset_code', 'asset_issuer'),)
+
+
 class ContractDelegationSnapshot(models.Model):
     """Retained source input and completion checkpoint for one daily attribution run."""
     day = models.DateField(primary_key=True)

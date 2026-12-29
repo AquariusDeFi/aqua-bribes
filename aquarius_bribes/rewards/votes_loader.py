@@ -5,10 +5,9 @@ from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 
 from django.conf import settings
-from django.db import IntegrityError, models
+from django.db import models
 
 import requests
-import sentry_sdk
 from stellar_sdk import StrKey
 
 from aquarius_bribes.rewards.contract_delegation import validate_source
@@ -16,13 +15,22 @@ from aquarius_bribes.rewards.models import ClaimableBalance, VoteSnapshot
 from aquarius_bribes.rewards.utils import _get_not_unconditinal_predicate
 from aquarius_bribes.utils.assets import get_asset_string
 
+# Connect and read timeouts, in seconds, for requests to the voting tracker.
+VOTING_TRACKER_TIMEOUT = (5, 120)
+
+
+class TrackerBehind(ValueError):
+    pass
+
 
 class VotesLoader(object):
     def __init__(self, market_key, snapshot_time, base_url=None, source_snapshot=None):
         self.market_key = market_key
         self.snapshot_time = snapshot_time
         self.source_snapshot = source_snapshot
-        self._contract_has_next = None
+        self._has_next = None
+        self._classic_accounts = set()
+        self._classic_count = None
         self._contract_view = None
         self._contract_count = None
         self._contract_rows = []
@@ -38,21 +46,30 @@ class VotesLoader(object):
         self.base_url = base_url or settings.VOTING_TRACKER_URL
 
     def _get_page(self, page, page_limit: int = 200):
+        timeout = (5, 20) if self.source_snapshot is not None else VOTING_TRACKER_TIMEOUT
         response = requests.get(
             f'{self.base_url}/api/market-keys/{self.market_key}/votes/'
             f'?limit={page_limit}&timestamp={int(self.snapshot_time.timestamp())}&page={page}'
             + ('&include_assets=1' if self.source_snapshot is not None else ''),
-            timeout=(5, 20),
+            timeout=timeout,
         )
+        response.raise_for_status()
+        body = response.json()
+        rows = body.get('results')
+        if not isinstance(rows, list) or type(body.get('count')) is not int or 'next' not in body:
+            raise ValueError('Incomplete voting page')
+        self._has_next = body['next'] is not None
+        if self._has_next and (not rows or not isinstance(body['next'], str) or not body['next']):
+            raise ValueError('Invalid intermediate voting page')
         if self.source_snapshot is not None:
-            response.raise_for_status()
-            body = response.json()
             network_id = hashlib.sha256(settings.STELLAR_PASSPHRASE.encode()).hexdigest()
             if (body.get('as_of') != int(self.snapshot_time.timestamp()) or body.get('network_id') != network_id
-                    or not isinstance(body.get('results'), list)
-                    or type(body.get('count')) is not int or not 0 <= body['count'] <= 10000
+                    or not 0 <= body['count'] <= 10000
                     or not re.fullmatch('[0-9a-f]{64}', str(body.get('view_id')))):
                 raise ValueError('Voting source did not confirm the pinned time, network and complete view')
+            through = body.get('ingested_through')
+            if type(through) is not int or through < body['as_of']:
+                raise TrackerBehind('Ordered vote ingestion has not reached the snapshot')
             if self._contract_view is None:
                 self._contract_view, self._contract_count = body['view_id'], body['count']
             if (body['view_id'], body['count']) != (self._contract_view, self._contract_count):
@@ -60,10 +77,7 @@ class VotesLoader(object):
             self._contract_rows.extend(body['results'])
             if len(self._contract_rows) > self._contract_count:
                 raise ValueError('Voting source returned more rows than its declared population')
-            self._contract_has_next = body.get('next') is not None
-            if self._contract_has_next and not body['results']:
-                raise ValueError('Empty intermediate vote page')
-            if not self._contract_has_next:
+            if not self._has_next:
                 contents = {'as_of': body['as_of'], 'network_id': network_id,
                             'market_key': str(self.market_key), 'results': self._contract_rows}
                 encoded = json.dumps(contents, sort_keys=True, separators=(',', ':')).encode()
@@ -71,7 +85,21 @@ class VotesLoader(object):
                 if len(self._contract_rows) != self._contract_count or actual != self._contract_view:
                     raise ValueError('Voting source view identity or complete denominator mismatch')
             return body['results']
-        return response.json().get('results', [])
+        if self._classic_count is None:
+            self._classic_count = body['count']
+        for row in rows:
+            value = Decimal(row['votes_value'])
+            if (not StrKey.is_valid_ed25519_public_key(row['voting_account']) or not value.is_finite()
+                    or value < 0 or value != value.quantize(Decimal('0.0000001'))):
+                raise ValueError('Invalid Classic vote')
+            if row['voting_account'] in self._classic_accounts:
+                raise ValueError('Duplicate Classic voting account')
+            self._classic_accounts.add(row['voting_account'])
+        seen = len(self._classic_accounts)
+        if (body['count'] != self._classic_count or seen > self._classic_count
+                or self._has_next != (seen < self._classic_count)):
+            raise ValueError('Incomplete Classic vote view')
+        return rows
 
     def process_vote(self, vote):
         return VoteSnapshot(
@@ -102,7 +130,7 @@ class VotesLoader(object):
     def has_delegated_votes(self, voting_account):
         asset_filter = self._get_delegated_asset_filter()
 
-        date = self.snapshot_time.replace(hour=0)
+        date = self.snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
         return ClaimableBalance.objects.filter(
             loaded_at__gte=date, loaded_at__lt=date + timedelta(days=1),
         ).filter(owner=voting_account).filter(
@@ -112,7 +140,7 @@ class VotesLoader(object):
     def amount_delegated_votes(self, voting_account):
         asset_filter = self._get_delegated_asset_filter()
 
-        date = self.snapshot_time.replace(hour=0)
+        date = self.snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
         return ClaimableBalance.objects.filter(
             loaded_at__gte=date, loaded_at__lt=date + timedelta(days=1),
         ).filter(owner=voting_account).filter(
@@ -127,7 +155,7 @@ class VotesLoader(object):
 
         asset_filter = self._get_delegatable_asset_filter()
 
-        date = self.snapshot_time.replace(hour=0)
+        date = self.snapshot_time.replace(hour=0, minute=0, second=0, microsecond=0)
         delegated_votes = ClaimableBalance.objects.filter(
             loaded_at__gte=date, loaded_at__lt=date + timedelta(days=1),
         ).filter(
@@ -210,14 +238,17 @@ class VotesLoader(object):
         if not incoming:
             return [self.process_vote(vote)]
         donors = self.source_snapshot.payload['delegates'].get(account, [])
-        if not donors:
-            raise ValueError('No historical donor weights exist for delegated votes')
-        denominator = sum(int(donor['weight']) for donor in donors)
         rows = [VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=total, voting_account=account,
                              market_key_id=self.market_key, has_delegation=True)]
         if total > incoming:
             rows.append(VoteSnapshot(snapshot_time=self.snapshot_time, votes_value=total - incoming,
                                      voting_account=account, market_key_id=self.market_key))
+        # The complete Upvote snapshot emits positive weights only. After the
+        # last donor leaves, a residual Classic dICE vote can still be open.
+        # As in Classic, preserve the gross row, paying only the own portion.
+        if not donors:
+            return rows
+        denominator = sum(int(donor['weight']) for donor in donors)
         units = int(incoming * 10000000)
         for donor in donors:
             allocated = units * int(donor['weight']) // denominator
@@ -247,17 +278,7 @@ class VotesLoader(object):
         return list(aggregated.values())
 
     def save_all_items(self, processed):
-        if self.source_snapshot is not None:
-            VoteSnapshot.objects.bulk_create(processed, batch_size=5000)
-            return
-        try:
-            VoteSnapshot.objects.bulk_create(processed, batch_size=5000)
-        except IntegrityError:
-            for item in processed:
-                try:
-                    item.save()
-                except IntegrityError as err:
-                    sentry_sdk.capture_exception(err)
+        VoteSnapshot.objects.bulk_create(processed, batch_size=5000)
 
     def load_votes(self):
         page = 1
@@ -279,7 +300,7 @@ class VotesLoader(object):
                         self.process_vote(vote)
                     )
 
-            if self.source_snapshot is not None and self._contract_has_next is False:
+            if self._has_next is False:
                 break
             page += 1
             votes = self._get_page(page)

@@ -1,0 +1,53 @@
+# Run locally with docker compose -f compose.ci.yml run --build --rm test
+# Only dependency installation needs the network. PostgreSQL uses a Unix socket.
+name: aqua-bribes-ci
+services:
+  db:
+    image: postgres:15
+    network_mode: none
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  test:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.11
+        WORKDIR /build
+        RUN pip install pipenv==2026.10.4
+        COPY Pipfile Pipfile.lock ./
+        RUN --mount=type=cache,target=/root/.cache pipenv verify && PIPENV_VENV_IN_PROJECT=1 pipenv sync --dev
+        ENV PATH="/build/.venv/bin:$$PATH" PYTHONDONTWRITEBYTECODE=1
+    network_mode: none
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - socket:/var/run/postgresql
+      - ./manage.py:/code/manage.py:ro
+      - ./config:/code/config:ro
+      - ./aquarius_bribes:/code/aquarius_bribes:ro
+    working_dir: /code
+    environment:
+      DATABASE_URL: postgres://postgres@/postgres
+      PGHOST: /var/run/postgresql
+      SECRET_KEY: ci-only
+      DJANGO_SETTINGS_MODULE: config.settings.test
+    command:
+      - bash
+      - -ec
+      - |
+        python manage.py check
+        python manage.py makemigrations --check --dry-run
+        # The tagged cases fund accounts and submit transactions on Stellar Testnet.
+        python manage.py test --noinput --exclude-tag=stellar_testnet
+
+volumes:
+  socket:

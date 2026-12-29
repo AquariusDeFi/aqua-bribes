@@ -4,7 +4,7 @@ import requests
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from stellar_sdk import Asset
@@ -19,6 +19,9 @@ from aquarius_bribes.utils.soroban import get_token_symbol
 
 
 logger = logging.getLogger(__name__)
+
+# Connect and read timeouts, in seconds, for requests to the market keys tracker.
+MARKETKEYS_TRACKER_TIMEOUT = (5, 120)
 
 
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 30, time_limit=60 * 35)
@@ -71,7 +74,7 @@ def load_market_key_details():
             url = "{}/api/market-keys/?account_id={}".format(
                 settings.MARKETKEYS_TRACKER_URL.rstrip('/'), market_key.market_key,
             )
-            response = requests.get(url)
+            response = requests.get(url, timeout=MARKETKEYS_TRACKER_TIMEOUT)
             key_info = response.json()['results'][0]
 
             if key_info['asset1'] and key_info['asset2']:
@@ -227,7 +230,18 @@ def task_aggregate_bribes(start_at=None, stop_at=None):
             )
         )
 
-    AggregatedByAssetBribe.objects.bulk_create(aggregated_bribes)
+    # Payouts reference these rows, so a repeated run for the same week updates
+    # the existing row of each key in place and creates only the missing ones.
+    with transaction.atomic():
+        for bribe in aggregated_bribes:
+            AggregatedByAssetBribe.objects.update_or_create(
+                market_key_id=bribe.market_key_id,
+                asset_code=bribe.asset_code,
+                asset_issuer=bribe.asset_issuer,
+                start_at=bribe.start_at,
+                stop_at=bribe.stop_at,
+                defaults={'total_reward_amount': bribe.total_reward_amount},
+            )
 
 
 @celery_app.task(ignore_result=True, soft_time_limit=60 * 30, time_limit=60 * 35)

@@ -159,7 +159,7 @@ if CELERY_ENABLED:
 # --------------------------------------------------------------------------
 
 # Enable/disable run newrelic python agent with django application.
-NEWRELIC_DJANGO_ACTIVE = env.bool('NEWRELIC_DJANGO_ACTIVE')
+NEWRELIC_DJANGO_ACTIVE = env.bool('NEWRELIC_DJANGO_ACTIVE', default=False)
 
 # Sentry config
 # -------------
@@ -178,13 +178,19 @@ if SENTRY_ENABLED:
 # Horizon configuration
 # --------------------------------------------------------------------------
 
-# Env-driven so a non-mainnet deployment (e.g. testnet) can override it.
-# Defaults to the mainnet passphrase — prod behaviour is unchanged.
-STELLAR_PASSPHRASE = env('STELLAR_PASSPHRASE', default='Public Global Stellar Network ; September 2015')
-HORIZON_URL = env('HORIZON_URL', default='https://horizon.stellar.org')
-SOROBAN_RPC_URL = env('SOROBAN_RPC_URL', default='https://mainnet.sorobanrpc.com')
+def _testnet_value(name, expected):
+    value = env(name)
+    if value != expected:
+        raise ValueError(f'Unexpected Testnet value for {name}')
+    return value
 
-MARKETKEYS_TRACKER_URL = env('MARKETKEYS_TRACKER_URL', default='https://marketkeys-tracker.aqua.network')
+
+STELLAR_PASSPHRASE = _testnet_value('STELLAR_PASSPHRASE', 'Test SDF Network ; September 2015')
+HORIZON_URL = _testnet_value('HORIZON_URL', 'https://horizon-testnet.aqua.network')
+SOROBAN_RPC_URL = _testnet_value('SOROBAN_RPC_URL', 'https://soroban-rpc-testnet.aqua.network')
+
+VOTING_TRACKER_URL = _testnet_value('VOTING_TRACKER_URL', 'https://voting-tracker-testnet.aqua.network')
+MARKETKEYS_TRACKER_URL = _testnet_value('MARKETKEYS_TRACKER_URL', 'https://marketkeys-tracker-testnet.aqua.network')
 
 # Bribe configuration
 # --------------------------------------------------------------------------
@@ -206,16 +212,9 @@ DELEGATABLE_ASSETS = [
 
 AMM_PROTOCOL_BRIBES_ADMIN_ADDRESS = env('AMM_PROTOCOL_BRIBES_ADMIN_ADDRESS')
 
-# Upstream services aqua-bribes consumes. Env-driven so a non-mainnet
-# deployment can point them at testnet hosts; defaults are the mainnet hosts,
-# so prod behaviour is unchanged.
-VOTING_TRACKER_URL = env('VOTING_TRACKER_URL', default='https://voting-tracker.aqua.network')
-MARKETKEYS_TRACKER_URL = env('MARKETKEYS_TRACKER_URL', default='https://marketkeys-tracker.aqua.network')
-
-
 # Contract attribution is opt-in; provision identities and the service token before enabling.
 CONTRACT_DELEGATION_SNAPSHOTS_ENABLED = env.bool('CONTRACT_DELEGATION_SNAPSHOTS_ENABLED', default=False)
-CONTRACT_DELEGATION_SNAPSHOT_URL = env('CONTRACT_DELEGATION_SNAPSHOT_URL', default='')
+CONTRACT_DELEGATION_SNAPSHOT_URL = _testnet_value('CONTRACT_DELEGATION_SNAPSHOT_URL', 'https://ice-distributor-testnet.aqua.network')
 CONTRACT_DELEGATION_SNAPSHOT_TOKEN = env('CONTRACT_DELEGATION_SNAPSHOT_TOKEN', default='')
-CONTRACT_DELEGATION_UPVOTE_PROXY = env('CONTRACT_DELEGATION_UPVOTE_PROXY', default='')
-CONTRACT_DELEGATION_LOCKER = env('CONTRACT_DELEGATION_LOCKER', default='')
+CONTRACT_DELEGATION_UPVOTE_PROXY = _testnet_value('CONTRACT_DELEGATION_UPVOTE_PROXY', 'CAACTYVX4DRXV7HDZ4XGIVMBUQV5VVAWEFNL5YBH7QRUAVGIG4SDOB3K')
+CONTRACT_DELEGATION_LOCKER = _testnet_value('CONTRACT_DELEGATION_LOCKER', 'CAU5JTZ5D3TUK53WOTT5UO75U6IYAFXSGCEWJJYVIAEJJ4N5AVM72DZV')
