@@ -19,7 +19,7 @@ from aquarius_bribes.rewards.models import ClaimableBalance, ContractDelegationS
 from aquarius_bribes.rewards.reward_payer import RewardPayer
 from aquarius_bribes.rewards.trustees_loader import TrusteesLoader
 from aquarius_bribes.rewards.utils import SecuredWallet
-from aquarius_bribes.rewards.votes_loader import VotesLoader
+from aquarius_bribes.rewards.votes_loader import TrackerBehind, VotesLoader
 from aquarius_bribes.taskapp import app as celery_app
 
 logger = logging.getLogger(__name__)
@@ -79,8 +79,8 @@ def task_run_load_votes():
     task_make_trustees_snapshot.delay()
 
 
-@celery_app.task(ignore_result=True, soft_time_limit=60 * 60 * 1, time_limit=60 * (60 * 1 + 5))
-def task_load_votes(snapshot_time=None):
+@celery_app.task(bind=True, ignore_result=True, max_retries=5, soft_time_limit=60 * 60 * 1, time_limit=60 * (60 * 1 + 5))
+def task_load_votes(self, snapshot_time=None):
     cache.set(LOAD_VOTES_TASK_ACTIVE_KEY, True, LOAD_VOTES_TASK_TTL)
     try:
         now = (snapshot_time or timezone.now()).astimezone(utc_timezone.utc)
@@ -128,6 +128,9 @@ def task_load_votes(snapshot_time=None):
                 raise ValueError('Classic vote load crossed the UTC day boundary')
             guard.classic_loaded = True
             guard.save(update_fields=['classic_loaded'])
+    except TrackerBehind as exc:
+        # Retry after rolling back every market. Never drift into a new UTC day.
+        raise self.retry(exc=exc, args=(), kwargs={'snapshot_time': at}, countdown=30)
     finally:
         cache.set(LOAD_VOTES_TASK_ACTIVE_KEY, False, None)
 

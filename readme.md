@@ -208,6 +208,8 @@ rows require reconciliation before a reload. Do not delete receipts to retry.
 A complete Upvote snapshot lists only positive donor weights. After the last
 donor exits, a residual delegated vote remains in the gross audit row. As in
 Classic only the own portion enters the payable denominator. An incomplete
-snapshot or insufficient tracker progress rolls back all markets. Retry against
-the same retained source. Verify all payable donors are Stellar accounts before
+snapshot or insufficient tracker progress rolls back all markets. Tracker lag retries the
+same retained timestamp up to five times at 30-second intervals. After exhaustion
+investigate the stream and retry that exact snapshot. Classic claims require the
+current UTC day. Never roll back the code on a reserved day. Verify all payable donors are Stellar accounts before
 activation. Contracts can be delegates but cannot receive a Classic payout.

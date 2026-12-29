@@ -40,7 +40,7 @@ def validate_source(identity, payload):
             or not re.fullmatch('[0-9a-f]{64}', payload['ledger']['hash'])
             or payload.get('weight_denominator') != HORIZON):
         raise ValueError('Source snapshot network, contracts, timestamp or completeness mismatch')
-    if not isinstance(payload.get('delegates'), dict):
+    if not isinstance(payload.get('delegates'), dict) or not isinstance(payload.get('sources'), list):
         raise ValueError('Complete donor population is required')
     for delegate, donors in payload['delegates'].items():
         # The snapshot covers all Soroban delegates, including contracts that never cast a Classic vote.

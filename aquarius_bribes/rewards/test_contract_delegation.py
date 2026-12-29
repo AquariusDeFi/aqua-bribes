@@ -33,6 +33,7 @@ def envelope(donors=None, extra_delegate=None):
                           'locker_contract_id': LOCKER, 'contracts': {'Upvote': PROXY}},
         'projection': {'complete': True, 'fresh': True, 'observed_ledger': 100},
         'weight_denominator': 156 * 604800,
+        'sources': [],
         'delegates': {B: donors if donors is not None else [{'donor': A, 'weight': '1'}]},
     }
     if extra_delegate is not None:
@@ -181,6 +182,30 @@ class ContractAttributionTests(TestCase):
             task_load_votes(AT)
             self.assertEqual(get.call_count, 4)
             self.assertEqual(VoteSnapshot.objects.count(), 2)
+
+    @override_settings(CONTRACT_DELEGATION_SNAPSHOTS_ENABLED=True)
+    def test_lag_retries_exact_retained_timestamp(self):
+        record = self.snapshot()
+        with (
+            patch('aquarius_bribes.rewards.tasks.AggregatedByAssetBribe.objects.filter') as active,
+            patch('aquarius_bribes.rewards.votes_loader.requests.get',
+                  return_value=self.response([], ingested_through=None)),
+            patch.object(task_load_votes, 'retry', side_effect=RuntimeError('retry')) as retry,
+        ):
+            active.return_value.exists.return_value = True
+            active.return_value.values_list.return_value.distinct.return_value = [self.market.pk]
+            with self.assertRaisesRegex(RuntimeError, 'retry'):
+                task_load_votes(AT)
+            self.assertEqual(retry.call_args.kwargs['kwargs'], {'snapshot_time': AT})
+        record.refresh_from_db()
+        self.assertFalse(record.votes_loaded)
+
+    def test_source_population_required_even_before_residual_votes(self):
+        payload = envelope()['payload']
+        del payload['sources']
+        identity = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'population'):
+            validate_source(identity, payload)
 
     def test_rounding_uses_exact_integer_weights(self):
         self.load(self.snapshot([{'donor': A, 'weight': '1'}, {'donor': C, 'weight': '2'}]), '0.0000002', '0.0000002')

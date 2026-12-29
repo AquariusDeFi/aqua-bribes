@@ -19,6 +19,10 @@ from aquarius_bribes.utils.assets import get_asset_string
 VOTING_TRACKER_TIMEOUT = (5, 120)
 
 
+class TrackerBehind(ValueError):
+    pass
+
+
 class VotesLoader(object):
     def __init__(self, market_key, snapshot_time, base_url=None, source_snapshot=None):
         self.market_key = market_key
@@ -60,11 +64,12 @@ class VotesLoader(object):
         if self.source_snapshot is not None:
             network_id = hashlib.sha256(settings.STELLAR_PASSPHRASE.encode()).hexdigest()
             if (body.get('as_of') != int(self.snapshot_time.timestamp()) or body.get('network_id') != network_id
-                    or type(body.get('ingested_through')) is not int
-                    or body['ingested_through'] < body['as_of']
                     or not 0 <= body['count'] <= 10000
                     or not re.fullmatch('[0-9a-f]{64}', str(body.get('view_id')))):
                 raise ValueError('Voting source did not confirm the pinned time, network and complete view')
+            through = body.get('ingested_through')
+            if type(through) is not int or through < body['as_of']:
+                raise TrackerBehind('Ordered vote ingestion has not reached the snapshot')
             if self._contract_view is None:
                 self._contract_view, self._contract_count = body['view_id'], body['count']
             if (body['view_id'], body['count']) != (self._contract_view, self._contract_count):
@@ -238,8 +243,6 @@ class VotesLoader(object):
         # last donor leaves, a residual Classic dICE vote can still be open.
         # As in Classic, preserve the gross row, paying only the own portion.
         if not donors:
-            if not isinstance(self.source_snapshot.payload.get('sources'), list):
-                raise ValueError('Missing historical donor population')
             return rows
         denominator = sum(int(donor['weight']) for donor in donors)
         units = int(incoming * 10000000)
