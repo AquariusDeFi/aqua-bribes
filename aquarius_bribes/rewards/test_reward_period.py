@@ -3,7 +3,7 @@ from decimal import Decimal
 from unittest.mock import Mock, patch
 
 from django.db import transaction
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from aquarius_bribes.bribes.models import AggregatedByAssetBribe, MarketKey
 from aquarius_bribes.rewards import eligibility, tasks
@@ -253,3 +253,143 @@ class RewardPeriodTests(TestCase):
         self.pay()
         self.assertEqual(len(DailyVoteSource.objects.get().payout_plan['bribes']), 2)
         self.submit.assert_not_called()
+
+    def test_second_payment_history_failure_stops_before_first_build(self):
+        self.load()
+        original = tasks.RewardPayer._clean_rewards
+
+        def read(payer, votes):
+            if payer.bribe.asset_code == 'BBB':
+                raise RuntimeError('missing payment history')
+            return original(payer, votes)
+
+        with patch.object(tasks.RewardPayer, '_clean_rewards', read), self.assertRaises(RuntimeError):
+            self.pay()
+        self.build.assert_not_called()
+
+    def test_bad_second_memo_stops_before_build(self):
+        self.load()
+        MarketKey.objects.filter(pk=C).update(raw_asset1='broken', raw_asset2='native')
+        self.blocked()
+        self.build.assert_not_called()
+
+    def test_duplicate_active_incentive_is_not_a_second_obligation(self):
+        duplicate = self.bribes[1]
+        duplicate.pk = None
+        duplicate.save()
+        self.load()
+        self.blocked()
+        self.blocked()
+        self.build.assert_not_called()
+
+    def test_wrong_asset_and_duplicate_claim_never_complete_classic_day(self):
+        from aquarius_bribes.rewards.models import ClaimableBalance
+
+        claim = {
+            'id': '0' * 72, 'asset': f'upvoteICE:{ISSUER}', 'amount': '1', 'sponsor': A,
+            'last_modified_time': AT, 'last_modified_ledger': 1, 'paging_token': '1',
+            'claimants': [{'destination': B, 'predicate': {'unconditional': True}}],
+        }
+        for change in ({'asset': f'dICE:{ISSUER}', 'id': '1' * 72}, {}):
+            second = {**claim, 'paging_token': '2', **change}
+            with (
+                patch.object(tasks.ClaimLoader, '_get_page', side_effect=[[claim], [second], [], []]),
+                patch.object(tasks.VotesLoader, '_get_page', return_value=[]),
+                self.assertRaises(ValueError),
+            ):
+                tasks.task_load_votes.run(AT)
+            self.assertFalse(ClaimableBalance.objects.exists())
+            self.assertFalse(DailyVoteSource.objects.exists())
+            self.pay()
+            self.submit.assert_not_called()
+
+    def test_bad_sequence_alone_cannot_resolve_submission(self):
+        from stellar_sdk.exceptions import BadRequestError
+
+        self.load()
+        error = BadRequestError.__new__(BadRequestError)
+        error.status = 400
+        error.extras = {'result_codes': {'transaction': 'tx_bad_seq'}}
+        self.submit.side_effect = error
+        self.pay()
+        self.blocked()
+        self.assertEqual(self.submit.call_count, 1)
+
+
+class PayoutExecutionTests(TransactionTestCase):
+    def test_expired_cache_lease_does_not_allow_two_submissions(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from django.db import connections
+
+        from aquarius_bribes.rewards.period import payout_digest
+
+        market = MarketKey.objects.create(market_key=A)
+        bribe = AggregatedByAssetBribe.objects.create(market_key=market, asset_code='XLM', asset_issuer='')
+        vote = VoteSnapshot.objects.create(snapshot_time=AT.date(), market_key=market, voting_account=B, votes_value=1)
+        payer = tasks.RewardPayer(bribe, Mock(), bribe.asset, Decimal(1))
+        batch = payer.prepare([vote], Decimal(1))
+        DailyVoteSource.objects.create(
+            day=AT.date(), contract=False, classic_loaded=True, vote_digest='a' * 64,
+            payout_plan={'votes': 'a' * 64, 'bribes': {str(bribe.pk): payout_digest(bribe, batch)}},
+        )
+        ready = Barrier(2)
+        server = Mock()
+
+        def submit(tx):
+            return {'successful': True, 'hash': tx.hash_hex()}
+
+        server.submit_transaction.side_effect = submit
+
+        def worker(n):
+            try:
+                local = tasks.RewardPayer(bribe, Mock(), bribe.asset, Decimal(1))
+                local.server = server
+
+                def build(page):
+                    ready.wait(timeout=10)
+                    return Mock(hash_hex=Mock(return_value=f'{n:064x}'))
+
+                local._build_transaction = build
+                payouts = local.prepare([vote], Decimal(1))
+                unpaid = local.pending(payouts, AT.date())
+                return local.pay_reward(payouts, unpaid, day=AT.date())
+            except ValueError as exc:
+                if 'unresolved payout' not in str(exc) and 'concurrent payout' not in str(exc):
+                    raise
+                return False
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(worker, (1, 2)), [True, False])
+        server.submit_transaction.assert_called_once()
+        self.assertEqual(Payout.objects.get().status, Payout.STATUS_SUCCESS)
+
+    def test_payout_http_client_never_retries_post(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+
+        seen = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                seen.append(self.path)
+                self.send_response(504)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(('127.0.0.1', 0), Gateway) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                payer = tasks.RewardPayer(Mock(), Mock(), Mock(), Decimal(1))
+                client = payer.server._client
+                client.post(f'http://127.0.0.1:{server.server_port}/transactions', data={'tx': 'offline'})
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(seen, ['/transactions'])

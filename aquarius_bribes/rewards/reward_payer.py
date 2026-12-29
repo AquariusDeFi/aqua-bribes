@@ -8,7 +8,7 @@ from django.utils import timezone
 
 import sentry_sdk
 from billiard.exceptions import SoftTimeLimitExceeded
-from stellar_sdk import StrKey
+from stellar_sdk import RequestsClient, StrKey
 from stellar_sdk.exceptions import BaseHorizonError, NotFoundError
 from stellar_sdk.transaction_builder import TransactionBuilder, TransactionEnvelope
 
@@ -26,19 +26,20 @@ class RewardPayer:
         self.bribe = bribe
         self.asset = reward_asset
         self.payer_wallet = payer_wallet
-        self.server = get_horizon()
+        # The SDK normally retries POST on gateway errors. Never let a
+        # transport retry obscure a possibly successful first submission.
+        client = RequestsClient(num_retries=0)
+        client._session.max_redirects = 0
+        self.server = get_horizon(client=client)
         self.stop_at = stop_at
         self.reward_amount = reward_amount
-
-    def _get_memo(self):
-        return self.bribe.market_key.payout_memo
 
     def _build_transaction(self, payouts) -> TransactionEnvelope:
         builder = TransactionBuilder(
             source_account=self.server.load_account(self.payer_wallet.public_key),
             network_passphrase=settings.STELLAR_PASSPHRASE,
             base_fee=settings.BASE_FEE,
-        ).add_text_memo(self._get_memo())
+        ).add_text_memo(self.memo)
         for payout in payouts:
             builder.append_payment_op(
                 destination=payout.vote_snapshot.voting_account,
@@ -50,6 +51,8 @@ class RewardPayer:
 
     def prepare(self, votes, total_votes):
         payouts = []
+        if votes:
+            self.memo = self.bribe.market_key.payout_memo
         for vote in votes:
             if not StrKey.is_valid_ed25519_public_key(vote.voting_account):
                 raise ValueError('Invalid voting account')
@@ -158,7 +161,7 @@ class RewardPayer:
                                 message='confirmed_failed' if code == 'op_success' else code,
                             )
                 elif codes.get('transaction') in (
-                    'tx_bad_auth', 'tx_bad_seq', 'tx_insufficient_balance', 'tx_insufficient_fee',
+                    'tx_bad_auth', 'tx_insufficient_balance', 'tx_insufficient_fee',
                 ):
                     pending.update(message='confirmed_failed')
             return False
@@ -172,11 +175,17 @@ class RewardPayer:
         pending.update(message='unknown_response_no_successful_field')
         return False
 
-    def pay_reward(self, payouts, *, day):
+    def pending(self, payouts, day):
+        # Resolve all prior payment decisions for every market before the first
+        # build. The reservation repeats the concurrency check under a row lock.
+        votes = VoteSnapshot.objects.filter(snapshot_time=day, pk__in=[p.vote_snapshot_id for p in payouts])
+        if votes.count() != len(payouts):
+            raise ValueError(f'{day}: changed payout population')
+        return set(self._clean_rewards(votes).values_list('pk', flat=True))
+
+    def pay_reward(self, payouts, remaining, *, day):
         """Execute only the fully calculated batch recorded for this incentive."""
         batch_digest = payout_digest(self.bribe, payouts)
-        votes = VoteSnapshot.objects.filter(pk__in=[p.vote_snapshot_id for p in payouts])
-        remaining = set(self._clean_rewards(votes).values_list('pk', flat=True))
         unpaid = [p for p in payouts if p.vote_snapshot_id in remaining]
         for offset in range(0, len(unpaid), 100):
             if self.stop_at and timezone.now() > self.stop_at:

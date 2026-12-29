@@ -27,6 +27,9 @@ def vote_digest(day, markets, bribes, source_id=None):
 def verify_votes(guard, bribes):
     day = guard.day
     markets = sorted({b.market_key_id for b in bribes})
+    keys = {(b.market_key_id, b.asset_code, b.asset_issuer, b.start_at, b.stop_at) for b in bribes}
+    if len(keys) != len(bribes):
+        raise ValueError(f'{day}: duplicate aggregate incentive')
     contract = getattr(settings, 'CONTRACT_DELEGATION_SNAPSHOTS_ENABLED', False)
     source = ContractDelegationSnapshot.objects.filter(day=day).first()
     if guard.contract != contract or guard.classic_loaded == contract or contract != bool(source):

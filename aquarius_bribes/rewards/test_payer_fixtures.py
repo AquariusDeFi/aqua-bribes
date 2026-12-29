@@ -16,4 +16,4 @@ def pay_fixture(payer, votes, total_votes=None):
     guard.payout_plan.setdefault('bribes', {}).setdefault(str(payer.bribe.pk), payout_digest(payer.bribe, payouts))
     guard.save(update_fields=['payout_plan', 'vote_digest'])
     payer._clean_failed_payouts(votes)
-    return payer.pay_reward(payouts, day=day)
+    return payer.pay_reward(payouts, payer.pending(payouts, day), day=day)

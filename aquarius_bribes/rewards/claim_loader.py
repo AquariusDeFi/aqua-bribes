@@ -7,6 +7,7 @@ from stellar_sdk import ClaimPredicate, RequestsClient
 
 from aquarius_bribes.bribes.utils import get_horizon
 from aquarius_bribes.rewards.models import ClaimableBalance, Claimant
+from aquarius_bribes.utils.assets import get_asset_string
 
 
 class ClaimLoader(object):
@@ -44,6 +45,8 @@ class ClaimLoader(object):
             if not claims:
                 return
             for claim in claims:
+                if claim.get('asset') != get_asset_string(self.asset):
+                    raise ValueError('Claim asset mismatch')
                 self._process_claim(claim)
             next_cursor = claims[-1]['paging_token']
             if not next_cursor or next_cursor == cursor:
@@ -87,22 +90,19 @@ class ClaimLoader(object):
 
         date = timezone.now()
         date = date.replace(hour=0, minute=0, second=0, microsecond=0)
-        instance = ClaimableBalance.objects.filter(claimable_balance_id=claim['id'], loaded_at__gt=date).first()
-
-        if not instance:
-            instance = ClaimableBalance.objects.create(
-                claimable_balance_id=claim['id'],
-                asset_code=self.asset.code,
-                asset_issuer=self.asset.issuer,
-                amount=claim['amount'],
-                sponsor=claim['sponsor'],
-                paging_token='',
-                last_modified_time=claim['last_modified_time'],
-                last_modified_ledger=claim['last_modified_ledger'],
-                owner=owner,
-            )
-        else:
-            return instance
+        if ClaimableBalance.objects.filter(claimable_balance_id=claim['id'], loaded_at__gte=date).exists():
+            raise ValueError('Repeated daily claim')
+        instance = ClaimableBalance.objects.create(
+            claimable_balance_id=claim['id'],
+            asset_code=self.asset.code,
+            asset_issuer=self.asset.issuer,
+            amount=claim['amount'],
+            sponsor=claim['sponsor'],
+            paging_token='',
+            last_modified_time=claim['last_modified_time'],
+            last_modified_ledger=claim['last_modified_ledger'],
+            owner=owner,
+        )
 
         for claimant in claim['claimants']:
             Claimant.objects.create(

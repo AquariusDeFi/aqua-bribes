@@ -217,8 +217,11 @@ def task_pay_rewards(snapshot_time=None, reward_period=DEFAULT_REWARD_PERIOD):
         batches = _prepare_rewards(at, reward_period, stop_at)
         if batches:
             batches[0][0].reconcile_day(at.date())
-        for payer, payouts in batches:
-            if payouts and not payer.pay_reward(payouts, day=at.date()):
+        pending = [
+            (payer, payouts, payer.pending(payouts, at.date())) for payer, payouts in batches if payouts
+        ]
+        for payer, payouts, unpaid in pending:
+            if unpaid and not payer.pay_reward(payouts, unpaid, day=at.date()):
                 logger.warning('Rewards paused for %s at incentive %s', at.date(), payer.bribe.pk)
                 break
     finally:
